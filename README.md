@@ -9,14 +9,33 @@ A fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) that runs three lar
 | Quant | GSQ-RCO Q3_K, the word table in BF16 | GSQ-RCO IQ2_S | GSQ-RCO IQ2_XS |
 | Context | 1,048,576 tokens | 1,048,576 tokens | 1,048,576 tokens |
 | Writes, with 4K / **32K** / 128K tokens in the chat | 165 / **188** / 183 tok/s | 90 / **93** / 90 tok/s | 59 / **58** / 43 tok/s |
-| Reads 4K / **32K** / 128K tokens | 2,042 / **2,600** / 2,479 tok/s | 1,560 / **2,129** / 2,045 tok/s | 842 / **830** / 690 tok/s |
+| Reads 4K / **32K** / 128K tokens | 2,042 / **2,600** / 2,479 tok/s | 1,560 / **2,129** / 2,045 tok/s | 953 / **1,020** / 882 tok/s |
 | llama.cpp on the same PC, 32K, best of several settings | writes 55, reads 1,237 tok/s | writes 19, reads 250 tok/s | writes 6.0, reads 397 tok/s |
 | Details | [qwen4.md](docs/tigweld/qwen4.md) | [nano.md](docs/tigweld/nano.md) | [glimmer.md](docs/tigweld/glimmer.md) |
 
 <img src="docs/tigweld/writes.png" width="400" alt="Writing with 32,800 tokens in the chat, llama.cpp and tigweld. Qwen4 (GSQ-RCO Q3_K): 55 and 188 tok/s. Nano (GSQ-RCO IQ2_S): 19 and 93 tok/s. Glimmer (GSQ-RCO IQ2_XS): 6.0 and 58 tok/s.">
-<img src="docs/tigweld/reads.png" width="400" alt="Reading 32,800 tokens, llama.cpp and tigweld. Qwen4 (GSQ-RCO Q3_K): 1,237 and 2,600 tok/s. Nano (GSQ-RCO IQ2_S): 250 and 2,129 tok/s. Glimmer (GSQ-RCO IQ2_XS): 397 and 830 tok/s.">
+<img src="docs/tigweld/reads.png" width="400" alt="Reading 32,800 tokens, llama.cpp and tigweld. Qwen4 (GSQ-RCO Q3_K): 1,237 and 2,600 tok/s. Nano (GSQ-RCO IQ2_S): 250 and 2,129 tok/s. Glimmer (GSQ-RCO IQ2_XS): 397 and 1,020 tok/s.">
 
-Measured on December 29, 2026 with the start scripts, 1,048,576 tokens of context and [bench.py](scripts/tigweld/bench.py). It sends source files of this repository and a question or a small task, and the model answers with 512 tokens. Nothing comes from a cache. Each number is the mean of three runs, only Glimmer at 128K is one run. The first request after a start is slower, it is part of the numbers for 4K. llama.cpp is [f81a5a7](https://github.com/ggml-org/llama.cpp/tree/f81a5a79b057ddc4f09ca02718eaa037b16dc07b), the base of this fork, measured on December 27 and 29. We tried several settings for each model, all with a shorter context, which leaves it more of the card. The table and the charts show the best number for writing and the best one for reading, also if they come from different settings. Most of them are one run, some with shorter answers. Qwen4 and Nano ran, also with llama.cpp, as uncensored copies of the files that we link to: the copy of Qwen4 has the same size, the one of Nano is 0.2 GB larger. The model pages have the single runs behind this table and the settings.
+Measured on December 29, 2026 with the start scripts, 1,048,576 tokens of context and [bench.py](scripts/tigweld/bench.py). It sends source files of this repository and a question or a small task, and the model answers with 512 tokens. Nothing comes from a cache. Each number is the mean of three runs, only Glimmer at 128K is one run. The reading speed of Glimmer is from the newest version of this fork, its writing speed from the version before, which has the same kernels for writing. The first request after a start is slower, it is part of the numbers for 4K. llama.cpp is [f81a5a7](https://github.com/ggml-org/llama.cpp/tree/f81a5a79b057ddc4f09ca02718eaa037b16dc07b), the base of this fork, measured on December 27 and 29. We tried several settings for each model, all with a shorter context, which leaves it more of the card. The table and the charts show the best number for writing and the best one for reading, also if they come from different settings. Most of them are one run, some with shorter answers. Qwen4 and Nano ran, also with llama.cpp, as uncensored copies of the files that we link to: the copy of Qwen4 has the same size, the one of Nano is 0.2 GB larger. The model pages have the single runs behind this table and the settings.
+
+### Longer chats
+
+One chat that grows from 4K to 1M tokens, December 30, 2026, with `bench.py --grow`. The numbers are writes / reads in tok/s. Writing is the mean of three answers with 512 tokens each. Reading is for the part of the chat that is new in the row, once per row, and the first row is the first request after the start:
+
+| Context | Qwen4 35B (Q3_K) | Nano 95B (IQ2_S) | Glimmer 30B (IQ2_XS) |
+|---|---|---|---|
+| 4K | 166 / 1,212 | 90 / 1,076 | 75 / 865 |
+| 32K | 184 / 2,475 | 94 / 2,032 | 56 / 1,024 |
+| 64K | 193 / 2,391 | 95 / 1,925 | 56 / 937 |
+| 90K | 184 / 2,266 | 96 / 2,027 | 52 / 857 |
+| 128K | 186 / 2,277 | 95 / 1,938 | 46 / 795 |
+| 160K | 185 / 2,253 | 89 / 1,895 | 44 / 724 |
+| 212K | 180 / 2,194 | 87 / 1,856 | 43 / 663 |
+| 256K | 178 / 2,113 | 83 / 1,627 | 41 / 602 |
+| 512K | 178 / 1,991 | 74 / 1,386 | 30 / 458 |
+| 1M | 177 / 1,754 | 58 / 1,052 | 19 / 297 |
+
+Qwen4 writes at 1M tokens nearly as fast as at 32K. Nano keeps its speed up to about 128K tokens and writes 58 tok/s at 1M. Glimmer is dense and its attention sees the whole chat in 13 layers, so it gets slower all the way.
 
 The model pages also tell how it got there and what does not work.
 

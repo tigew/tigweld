@@ -1662,6 +1662,48 @@ void * llama_ffn_split::lend_memory(ggml_backend_dev_t dev, size_t & size) {
     return (char *) pool->data + pool_size(id);
 }
 
+// other programs take memory and give it back. The device reads the pages that are gone over PCIe
+void llama_ffn_split::look_at_loan() {
+    const int64_t t_now = ggml_time_us();
+    ++n_loan_steps;
+    if (t_loan_look != 0 && t_now - t_loan_look <= 500*1000) {
+        return;
+    }
+    bool lost = false;
+    bool back = false;
+    // first the parts that are here: another part must not take the memory for their missing pages
+    for (layer & r : layers) {
+        for (place & x : r.extra) {
+            if (x.loan_here) {
+                // half of the pages is enough: this costs less than the same weights on the CPU
+                x.loan_here = loan->fetch(x.reg.tensor->buffer, true) >= x.reg.nbytes()/2;
+                lost = lost || !x.loan_here;
+            }
+        }
+    }
+    if (!lost && (t_loan_back == 0 || t_now - t_loan_back > t_loan_wait)) {
+        for (layer & r : layers) {
+            for (place & x : r.extra) {
+                if (x.max > 0 && x.reg.loan && !x.loan_here) {
+                    x.loan_here = loan->fetch(x.reg.tensor->buffer, true) >= x.reg.nbytes();
+                    back = back || x.loan_here;
+                }
+            }
+        }
+    }
+    t_loan_look = ggml_time_us();
+    // a part that comes back must stay for about 50 steps, else the new graphs take more time than it saves
+    if (loan_judge && (lost || n_loan_steps > 50)) {
+        t_loan_wait = n_loan_steps > 50 ? 1000*1000 : std::min<int64_t>(2*t_loan_wait, 16*1000*1000);
+        loan_judge  = false;
+    }
+    if (back) {
+        t_loan_back  = t_loan_look;
+        n_loan_steps = 0;
+        loan_judge   = true;
+    }
+}
+
 void llama_ffn_split::use(uint32_t n_used, bool shrink) {
     bool synced = false;
     bool moved  = false;
@@ -1685,10 +1727,9 @@ void llama_ffn_split::use(uint32_t n_used, bool shrink) {
             }
         }
     }
-    // other programs take memory and give it back. The device reads the pages that are gone over PCIe
-    const int64_t t_now = loan != nullptr && n_used != UINT32_MAX ? ggml_time_us() : 0;
-    const bool    look  = t_now > 0 && (t_loan_look == 0 || t_now - t_loan_look > 500*1000);
-    const bool    bring = look && (t_loan_bring == 0 || t_now - t_loan_bring > 1000*1000);
+    if (loan != nullptr && n_used != UINT32_MAX) {
+        look_at_loan();
+    }
     size_t total = 0;
     size_t total_loan = 0;
     for (int il = 0; il < (int) layers.size(); ++il) {
@@ -1702,10 +1743,6 @@ void llama_ffn_split::use(uint32_t n_used, bool shrink) {
                 continue;
             }
             const size_t size = x.reg.nbytes();
-            if (look && x.reg.loan) {
-                // a part in use stays in use with half of its pages: this costs less than the same weights on the CPU
-                x.loan_here = loan->fetch(x.reg.tensor->buffer, bring) >= (x.n > 0 ? size/2 : size);
-            }
             const size_t cells = GGML_PAD((uint64_t) n_used*x.reg.row, 128); // of the tensor
             const size_t used  = std::min(size, cells - std::min(cells, x.reg.offs)) + 3*128;
             n[k] = std::min({ x.max, left, used < size ? (int64_t) ((size - used)/r.step_bytes)*STEP : 0 });
@@ -1741,12 +1778,6 @@ void llama_ffn_split::use(uint32_t n_used, bool shrink) {
         for (const place & x : r.extra) {
             (x.reg.loan ? total_loan : total) += x.n/STEP*r.step_bytes;
         }
-    }
-    if (look) {
-        t_loan_look = ggml_time_us();
-    }
-    if (bring) {
-        t_loan_bring = t_loan_look;
     }
     if (synced) {
         for (const layer & r : layers) {

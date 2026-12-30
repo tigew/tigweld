@@ -251,6 +251,22 @@ MTMD_API mtmd_bitmap * mtmd_bitmap_init_lazy(const mtmd_context * ctx,
                                              void * user_data,
                                              mtmd_bitmap_lazy_callback callback);
 
+// mtmd_bitmap deferred
+//
+// a still image whose file is decoded when the image is encoded, mtmd_tokenize() needs only its size nx * ny
+// this is useful for a chat that sends all its old images again: images that are in the KV cache are never encoded
+// note: an image that becomes more than one entry (e.g. tiles) is decoded by mtmd_tokenize()
+
+// returns the decoded image, or nullptr on failure; can be called from any thread
+typedef mtmd_bitmap * (* mtmd_bitmap_decode_callback)(const unsigned char * buf, size_t len);
+
+// buf is copied
+MTMD_API mtmd_bitmap * mtmd_bitmap_init_deferred(uint32_t nx,
+                                                 uint32_t ny,
+                                                 const unsigned char * buf,
+                                                 size_t len,
+                                                 mtmd_bitmap_decode_callback decode);
+
 // mtmd_input_chunks
 //
 // this is simply a list of mtmd_input_chunk

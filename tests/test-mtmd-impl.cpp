@@ -376,6 +376,31 @@ MAKE_TEST(test_image_preprocessor_lfm2_torch_resize) {
     }
 }
 
+MAKE_TEST(test_image_preprocessor_deepseek41v) {
+    mtmd_model model = {};
+    auto & hp = model.hparams;
+    hp.patch_size = 14;
+    hp.n_merge = 3;
+    hp.dsv4_max_n_token = 66;
+    for (int c = 0; c < 3; ++c) {
+        hp.image_mean[c] = hp.image_std[c] = 0.5f;
+    }
+    mtmd_image_preprocessor_deepseek41v preproc(&model);
+    for (const auto & size : std::vector<mtmd_image_size>{{84, 84}, {200, 90}, {900, 1200}}) {
+        const std::string name = std::to_string(size.width) + "x" + std::to_string(size.height);
+        mtmd_image_u8 image;
+        image.set_size(size, false);
+        image.cpy_buf(std::vector<uint8_t>((size_t) size.width * size.height * 3, 17));
+        const auto output = preproc.preprocess(image);
+        image.set_size(size, true);
+        const auto placeholder = preproc.preprocess(image);
+        t.assert_equal(name + " entries", output.entries.size(), placeholder.entries.size());
+        t.assert_true(name + " placeholder", placeholder.entries.at(0).is_placeholder());
+        t.assert_equal(name + " width", output.entries.at(0).nx(), placeholder.entries[0].nx());
+        t.assert_equal(name + " height", output.entries.at(0).ny(), placeholder.entries[0].ny());
+    }
+}
+
 MAKE_TEST(test_image_preprocessor_inkling2v) {
     mtmd_hparams hparams;
     hparams.patch_size = 20;
@@ -906,6 +931,7 @@ MAKE_TEST(test_helper_image_jpeg) {
     t.assert_equal("JPEG width", (uint32_t) 640, mtmd_bitmap_get_nx(result.bitmap));
     t.assert_equal("JPEG height", (uint32_t) 488, mtmd_bitmap_get_ny(result.bitmap));
     t.assert_equal("JPEG bytes", (size_t) 640 * 488 * 3, mtmd_bitmap_get_n_bytes(result.bitmap));
+    t.assert_equal("JPEG id", std::string("2dff664c0c8aaea18aff8cbe7e868845b775e90cdd7a0bac98df709b131deaa3"), std::string(mtmd_bitmap_get_id(result.bitmap)));
     mtmd_bitmap_free(result.bitmap);
 }
 
@@ -945,6 +971,37 @@ MAKE_TEST(test_helper_image_malformed) {
     t.assert_true("truncated PNG rejected", result.bitmap == nullptr && result.video_ctx == nullptr);
     mtmd_helper_video_free(result.video_ctx);
     mtmd_bitmap_free(result.bitmap);
+}
+
+MAKE_TEST(test_helper_image_deferred) {
+    // 2x1 image that no other test uses
+    const std::vector<unsigned char> data = {
+        0x50, 0x36, 0x0a, 0x32, 0x20, 0x31, 0x0a, 0x32, 0x35, 0x35, 0x0a,
+        0x0b, 0x15, 0x1f, 0x29, 0x33, 0x3d,
+    };
+    const std::string id = "0cc86b19f179f8beb89d8313eb2ee3d7f82440f16b140af66b5e19f55da12421";
+
+    // { name, defer_images, placeholder, bytes }
+    const std::vector<std::tuple<std::string, bool, bool, size_t>> loads = {
+        { "not deferred",          false, false, 6 },
+        { "placeholder",           true,  true,  0 },
+        { "first deferred load",   true,  false, 6 },
+        { "second deferred load",  true,  false, 0 },
+        { "not deferred, again",   false, false, 6 },
+    };
+    for (const auto & [name, defer, placeholder, n_bytes] : loads) {
+        mtmd_helper_init_opt opt = mtmd_helper_init_opt_default();
+        opt.defer_images = defer;
+        const auto result = mtmd_helper_bitmap_init_from_buf(nullptr, data.data(), data.size(), placeholder, opt);
+        if (!t.assert_true(name + " bitmap", result.bitmap != nullptr && result.video_ctx == nullptr)) {
+            continue;
+        }
+        t.assert_equal(name + " width",  (uint32_t) 2, mtmd_bitmap_get_nx(result.bitmap));
+        t.assert_equal(name + " height", (uint32_t) 1, mtmd_bitmap_get_ny(result.bitmap));
+        t.assert_equal(name + " bytes",  n_bytes, mtmd_bitmap_get_n_bytes(result.bitmap));
+        t.assert_equal(name + " id",     placeholder ? "" : id, std::string(mtmd_bitmap_get_id(result.bitmap)));
+        mtmd_bitmap_free(result.bitmap);
+    }
 }
 
 //

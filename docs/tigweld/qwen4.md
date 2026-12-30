@@ -37,15 +37,22 @@ So the first one is the best for writing (55 tok/s as a mean) and the last one f
 
 In use, an earlier build of this fork (d35d96cd2, December 24, 2026) wrote 196.4 and 195.6 tok/s, at 15.1 ms per step. This is from two replays of a part of a coding session: 13 requests in chats of 34K to 100K tokens, with the same answers each time. With the reading of the new tokens in between, about 880 per request, it is 187 to 188 tok/s. The first prompt of 29K tokens is not counted.
 
-At greater length (development builds of December 24, RAM at 2133, one public text, answers of 800 to 3,000 tokens, one or two runs per number, five for writing at 1M):
+One chat that grows from 4K to 1M tokens, December 30, 2026, with the same start script and `bench.py --grow`. Each row adds source code of this repository and then asks three questions, one after the other, with 512 tokens per answer. The answers are left out of the chat again. The reading speed is for the new tokens of the row only, and the first row is the first request after the start. One run:
 
-| tokens in the chat | reads | writes |
-|---|---|---|
-| 128K | 2,190 tok/s for the first 128K | 164 tok/s, 17.9 ms per step |
-| 512K | 1,912 tok/s from 128K to 512K | 170 tok/s, 22.6 ms per step, the drafts fit this text better (3.9 tokens per step, at 128K 2.9) |
-| 1M | 1,604 tok/s for the second half | 130 to 134 tok/s, 21.1 to 22.5 ms per step |
+| tokens in the chat | new tokens | reads them, tok/s | writes, tok/s | ms per step |
+|---|---|---|---|---|
+| 4,154 | 4,154 | 1,212 | 150.2, 180.5, 166.2 | 16.7, 14.0, 13.1 |
+| 32,845 | 28,717 | 2,475 | 167.4, 197.5, 187.2 | 15.0, 15.3, 14.7 |
+| 65,632 | 32,813 | 2,391 | 195.4, 189.3, 193.5 | 15.3, 14.9, 14.3 |
+| 92,275 | 26,669 | 2,266 | 176.3, 177.6, 197.0 | 14.4, 14.2, 15.0 |
+| 131,206 | 38,957 | 2,277 | 181.4, 191.9, 185.7 | 14.4, 15.8, 14.6 |
+| 163,993 | 32,813 | 2,253 | 181.1, 179.5, 194.5 | 14.9, 14.4, 14.4 |
+| 217,260 | 53,293 | 2,194 | 182.2, 184.5, 172.5 | 14.5, 14.6, 14.4 |
+| 262,335 | 45,101 | 2,113 | 180.3, 178.6, 174.4 | 14.7, 14.7, 14.8 |
+| 524,498 | 262,189 | 1,991 | 184.2, 178.0, 172.8 | 16.2, 16.7, 15.6 |
+| 1,040,229 | 515,757 | 1,754 | 158.3, 181.9, 192.2 | 15.2, 16.4, 17.8 |
 
-A full read of 1M tokens takes about 10 minutes.
+Reading all of the 1M tokens took 9 minutes.
 
 ## How it got there
 

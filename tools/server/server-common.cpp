@@ -14,6 +14,7 @@
 #include <cpp-httplib/httplib.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
@@ -362,67 +363,52 @@ std::vector<size_t> lora_get_enabled_ids(const std::vector<common_adapter_lora_i
 }
 
 //
-// base64 utils (TODO: use the base64::decode from base64.hpp)
+// base64 utils
 //
 
-static const std::string base64_chars =
-             "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-             "abcdefghijklmnopqrstuvwxyz"
-             "0123456789+/";
-
-static inline bool is_base64(uint8_t c) {
-    return (isalnum(c) || (c == '+') || (c == '/'));
-}
-
-static inline raw_buffer base64_decode(const std::string & encoded_string) {
-    int i = 0;
-    int j = 0;
-    int in_ = 0;
-
-    int in_len = encoded_string.size();
-
-    uint8_t char_array_4[4];
-    uint8_t char_array_3[3];
-
-    raw_buffer ret;
-
-    while (in_len-- && (encoded_string[in_] != '=') && is_base64(encoded_string[in_])) {
-        char_array_4[i++] = encoded_string[in_]; in_++;
-        if (i == 4) {
-            for (i = 0; i < 4; i++) {
-                char_array_4[i] = base64_chars.find(char_array_4[i]);
+// decodes up to the first character that is not base64
+static raw_buffer base64_decode(std::string_view in) {
+    // bits of each character at each of the 4 places of a group
+    static constexpr uint32_t invalid = 1u << 24;
+    static const auto table = [] {
+        const std::string_view chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::array<std::array<uint32_t, 256>, 4> res;
+        for (size_t place = 0; place < 4; ++place) {
+            res[place].fill(invalid);
+            for (size_t i = 0; i < chars.size(); ++i) {
+                res[place][(uint8_t) chars[i]] = (uint32_t) i << (18 - 6 * place);
             }
-
-            char_array_3[0] = ((char_array_4[0]      ) << 2) + ((char_array_4[1] & 0x30) >> 4);
-            char_array_3[1] = ((char_array_4[1] & 0xf) << 4) + ((char_array_4[2] & 0x3c) >> 2);
-            char_array_3[2] = ((char_array_4[2] & 0x3) << 6) +   char_array_4[3];
-
-            for (i = 0; (i < 3); i++) {
-                ret.push_back(char_array_3[i]);
-            }
-
-            i = 0;
         }
+        return res;
+    }();
+
+    const uint8_t * src = reinterpret_cast<const uint8_t *>(in.data());
+    const uint8_t * end = src + in.size();
+
+    raw_buffer ret(in.size() / 4 * 3 + 2);
+    uint8_t * dst = ret.data();
+
+    for (; end - src >= 4; src += 4, dst += 3) {
+        const uint32_t bits = table[0][src[0]] | table[1][src[1]] | table[2][src[2]] | table[3][src[3]];
+        if (bits & invalid) {
+            break;
+        }
+        dst[0] = (uint8_t) (bits >> 16);
+        dst[1] = (uint8_t) (bits >> 8);
+        dst[2] = (uint8_t) bits;
     }
 
-    if (i) {
-        for (j = i; j < 4; j++) {
-            char_array_4[j] = 0;
-        }
-
-        for (j = 0; j < 4; j++) {
-            char_array_4[j] = base64_chars.find(char_array_4[j]);
-        }
-
-        char_array_3[0] = ((char_array_4[0]      ) << 2) + ((char_array_4[1] & 0x30) >> 4);
-        char_array_3[1] = ((char_array_4[1] & 0xf) << 4) + ((char_array_4[2] & 0x3c) >> 2);
-        char_array_3[2] = ((char_array_4[2] & 0x3) << 6) +   char_array_4[3];
-
-        for (j = 0; j < i - 1; j++) {
-            ret.push_back(char_array_3[j]);
-        }
+    // the last group can have 2 or 3 characters
+    uint32_t bits = 0;
+    int      n    = 0;
+    for (; n < 3 && src + n < end && !(table[n][src[n]] & invalid); ++n) {
+        bits |= table[n][src[n]];
+    }
+    for (int i = 0; i < n - 1; ++i) {
+        *dst++ = (uint8_t) (bits >> (16 - 8 * i));
     }
 
+    ret.resize(dst - ret.data());
     return ret;
 }
 
@@ -1466,7 +1452,7 @@ server_tokens tokenize_input_subprompt(const llama_vocab * vocab, mtmd_context *
             // JSON object with prompt and multimodal key.
             std::vector<raw_buffer> files;
             for (const auto & entry : json_prompt.at(JSON_MTMD_DATA_KEY)) {
-                files.push_back(base64_decode(entry));
+                files.push_back(base64_decode(entry.get<std::string>()));
             }
             return process_mtmd_prompt(mctx, json_prompt.at(JSON_STRING_PROMPT_KEY), files, init_opt);
         } else {
@@ -1637,20 +1623,19 @@ void handle_media(
 
     } else if (string_starts_with(url, "data:")) {
         // try to decode base64 image, video, or audio
-        std::vector<std::string> parts = string_split<std::string>(url, /*separator*/ ',');
-        if (parts.size() != 2) {
+        const size_t sep = url.find(',');
+        if (sep == std::string::npos || url.find(',', sep + 1) != std::string::npos) {
             throw std::invalid_argument("Invalid uri-encoded base64 value");
-        } else if (!string_starts_with(parts[0], "data:image/")
-                && !string_starts_with(parts[0], "data:video/")
-                && !string_starts_with(parts[0], "data:audio/")) {
-            throw std::invalid_argument("Invalid uri format: " + parts[0]);
-        } else if (!string_ends_with(parts[0], "base64")) {
-            throw std::invalid_argument("uri must be base64 encoded");
-        } else {
-            auto base64_data = parts[1];
-            auto decoded_data = base64_decode(base64_data);
-            out_files.push_back(decoded_data);
         }
+        const std::string_view header = std::string_view(url).substr(0, sep);
+        if (!string_starts_with(header, "data:image/")
+                && !string_starts_with(header, "data:video/")
+                && !string_starts_with(header, "data:audio/")) {
+            throw std::invalid_argument("Invalid uri format: " + std::string(header));
+        } else if (!string_ends_with(header, "base64")) {
+            throw std::invalid_argument("uri must be base64 encoded");
+        }
+        out_files.push_back(base64_decode(std::string_view(url).substr(sep + 1)));
 
     } else {
         // try as raw base64 string
@@ -1658,9 +1643,16 @@ void handle_media(
         if (decoded_data.empty()) {
             throw std::runtime_error("Invalid base64 value");
         }
-        out_files.push_back(decoded_data);
+        out_files.push_back(std::move(decoded_data));
     }
 }
+
+// same as json_value(body, key, json::object()), but without a copy
+static const json & json_object_ref(const json & body, const std::string & key) {
+    static const json empty = json::object();
+    return body.contains(key) && !body.at(key).is_null() ? body.at(key) : empty;
+}
+
 // load media files from an OAI content array, then replace each media part with a media marker text part
 static void oaicompat_content_load_media(json & content, const server_chat_params & opt, std::vector<raw_buffer> & out_files, const std::string & marker, bool allow_media_marker_parts = false) {
     for (auto & p : content) {
@@ -1674,7 +1666,7 @@ static void oaicompat_content_load_media(json & content, const server_chat_param
                 throw std::runtime_error("image input is not supported - hint: if this is unexpected, you may need to provide the mmproj");
             }
 
-            json image_url = json_value(p, "image_url", json::object());
+            const json & image_url = json_object_ref(p, "image_url");
             std::string url = json_value(image_url, "url", std::string());
             handle_media(out_files, url, opt.media_path, opt.media_allow_private_urls);
 
@@ -1688,7 +1680,7 @@ static void oaicompat_content_load_media(json & content, const server_chat_param
             }
 
             // note: don't need to validate "format", it's redundant
-            json input_audio = json_value(p, "input_audio", json::object());
+            const json & input_audio = json_object_ref(p, "input_audio");
             std::string url  = json_value(input_audio, "data",
                                     json_value(input_audio, "url", std::string()));
             handle_media(out_files, url, opt.media_path, opt.media_allow_private_urls);
@@ -1703,7 +1695,7 @@ static void oaicompat_content_load_media(json & content, const server_chat_param
             }
 
             // accept the OpenAI-style "video_url" key as an alias of "input_video"
-            json input_video = json_value(p, type, json::object());
+            const json & input_video = json_object_ref(p, type);
             std::string url  = json_value(input_video, "data",
                                     json_value(input_video, "url", std::string()));
             handle_media(out_files, url, opt.media_path, opt.media_allow_private_urls);

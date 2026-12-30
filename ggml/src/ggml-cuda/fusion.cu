@@ -12,6 +12,7 @@
 #include "inkling2.cuh"
 #include "mm.cuh"
 #include "mmq-few.cuh"
+#include "mmq-tiles.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
 #include "mmvq-tiles.cuh"
@@ -65,6 +66,9 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
     }
     if (ggml_cuda_is_tiled(ffn_up->src[0]) || ggml_cuda_is_tiled(ffn_gate->src[0])) {
         return false;
+    }
+    if (glu->data == GGML_BACKEND_NO_MEMORY) {
+        return false; // see ggml_cuda_wide_glu
     }
 
     if (ggml_get_src_scale(ffn_up, 0) || ggml_get_src_scale(ffn_gate, 0)) {
@@ -2120,6 +2124,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return n;
     }
     if (int n = ggml_cuda_try_fuse_ffn_ends(cuda_ctx, cgraph, i)) {
+        return n;
+    }
+    if (int n = ggml_cuda_try_fuse_wide_ends(cuda_ctx, cgraph, i)) {
         return n;
     }
 

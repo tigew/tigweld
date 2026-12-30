@@ -47,6 +47,10 @@
 #include <windows.h>
 #endif
 
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
 constexpr int HTTP_POLLING_SECONDS = 1;
 
 // TIGWELD_SPEC_TRACE=1: time the parts of each generation step and print the mean per step to stderr,
@@ -1630,6 +1634,8 @@ private:
     int64_t t_background_pause   = 0;
     int64_t t_background_token   = 0; // its last token, or the last time that there was no room for the chat
 
+    bool heap_used = false; // a request came after the last trim_heap()
+
     server_metrics metrics;
 
     // queued prompt stats - llama_decode() is async, so the timing is only valid after a sync
@@ -1962,6 +1968,12 @@ private:
             init_opt.video_params.timestamp_interval_ms = params_base.video_timestamp_interval_ms;
             init_opt.video_params.ffmpeg_bin_dir = params_base.video_ffmpeg_bin_dir.empty()
                                 ? nullptr : params_base.video_ffmpeg_bin_dir.c_str();
+
+            const char * defer = getenv("TIGWELD_DEFER_IMAGES");
+            init_opt.defer_images = defer && atoi(defer) != 0;
+            if (init_opt.defer_images) {
+                SRV_WRN("%s", "TIGWELD_DEFER_IMAGES = 1\n");
+            }
 
             if (params_base.ctx_shift) {
                 params_base.ctx_shift = false;
@@ -2415,11 +2427,10 @@ private:
         queue_tasks.on_sleeping_state([this](bool sleeping) {
             handle_sleeping_state(sleeping);
         });
-        if (background_min > 0) {
-            queue_tasks.on_wait([this]() {
-                return has_background_work();
-            });
-        }
+        queue_tasks.on_wait([this]() {
+            trim_heap();
+            return background_min > 0 && has_background_work();
+        });
 
         metrics.init();
 
@@ -2872,6 +2883,21 @@ private:
         return true;
     }
 
+    // glibc keeps freed blocks for the threads that got them, give them back to the system
+    // note: called about one second after the last task, the HTTP threads have freed their requests then
+    void trim_heap() {
+        if (!heap_used) {
+            return;
+        }
+        heap_used = false;
+
+#if defined(__GLIBC__)
+        const int64_t t_start = ggml_time_us();
+        malloc_trim(0);
+        SRV_INF("the heap was trimmed in %.1f ms\n", (ggml_time_us() - t_start) / 1000.0);
+#endif
+    }
+
     // a request that is not part of a chat can use the slot now
     bool has_background_work() const {
         if ((!background && background_tasks.empty()) || slots[0].is_processing()) {
@@ -3066,6 +3092,8 @@ private:
     }
 
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
+        heap_used = true;
+
         auto task_loras = get_task_lora(task);
 
         // the state can come from the prompt cache, so it is compared with its own lora config, not with the one of the last task

@@ -70,6 +70,8 @@ struct mtmd_helper_init_opt {
     struct mtmd_helper_video_init_params video_params;
     // audio: decode at the source rate, then resample with a windowed sinc as torchaudio.functional.resample (default: false, miniaudio linear)
     bool audio_resample_sinc;
+    // still images except webp: a file that this process has decoded before gives a deferred bitmap, see mtmd_bitmap_init_deferred() (default: false)
+    bool defer_images;
 };
 typedef struct mtmd_helper_init_opt mtmd_helper_init_opt;
 

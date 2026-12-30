@@ -10,6 +10,7 @@
 #include "fattn-gqa.cuh"
 #include "fattn-lists.cuh"
 #include "fattn-long.cuh"
+#include "fattn-window.cuh"
 #include "fattn.cuh"
 #include "pp.cuh"
 
@@ -1325,6 +1326,9 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     if (ggml_flash_attn_ext_has_lists(dst)) {
         return ggml_cuda_flash_attn_ext_lists_get_alloc_size(dst);
     }
+    if (ggml_cuda_flash_attn_ext_window_supported(device, dst)) {
+        return ggml_nbytes(dst);
+    }
 
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
@@ -1381,6 +1385,10 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         }
         GGML_ASSERT(ggml_cuda_flash_attn_ext_mma_q4_supported(ctx.device, dst));
         ggml_cuda_flash_attn_ext_mma_q4(ctx, dst);
+        return;
+    }
+    if (ggml_cuda_flash_attn_ext_window_supported(ctx.device, dst)) {
+        ggml_cuda_flash_attn_ext_window(ctx, dst);
         return;
     }
     if (ggml_cuda_pp_flash_attn_supported(ctx.device, dst)) {

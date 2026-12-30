@@ -1,4 +1,4 @@
-#include "mmvq-tiles.cuh"
+#include "mmq-tiles.cuh"
 #include "mmvq-tiles-types.cuh"
 #include "common-arch.cuh"
 #include "common-context.cuh"
@@ -13,20 +13,8 @@
 // The weights become signed bytes with one factor for 256 values of a row, so that a sum of products needs only one FMA. This rounds the weights of all types but Q3_K a little.
 // A block has NR groups of 64 rows and 8/NR groups of 64 columns. Its warps decode the weights together, then each warp multiplies 64 rows with 64 columns.
 static constexpr int WIDE_WARPS = 8;
-static constexpr int WIDE_COLS  = 64;
 static constexpr int WIDE_ROWS  = 64;
 static constexpr int WIDE_G     = WIDE_ROWS/8; // groups of 8 rows of a warp
-static constexpr int WIDE_N     = WIDE_COLS/8; // groups of 8 columns of a warp
-
-// src1 for 64 columns, in steps of 64 values. Lane 4*m + c reads for each group i of 8 columns:
-// 16 bytes at 512*i + 16*lane:                  column 8*i + m, the values 8*c.. of both blocks of 32 values
-// 8 bytes at WIDE_VALUES + 32*i + 8*c:          FP16 scales of the columns 8*i + 2*c and the next one, for both blocks
-// after all steps, 8 bytes at 256*k + 32*i + 8*c: TILE_BIAS_F times the sum of these scales for the values 256*k.. (FP32)
-static constexpr int WIDE_VALUES = 512*WIDE_N;
-static constexpr int WIDE_STEP   = WIDE_VALUES + 32*WIDE_N;
-
-static __host__ __device__ constexpr size_t wide_offsets(const int64_t nval) { return (size_t) (nval/64)*WIDE_STEP; }
-static __host__ __device__ constexpr size_t wide_stride (const int64_t nval) { return wide_offsets(nval) + (size_t) (nval/256)*256; }
 
 template <int I> struct wide_tag { static constexpr int v = I; };
 
@@ -89,7 +77,6 @@ struct wide_base {
     typedef tile_type<type> T;
     typedef typename T::raw raw;
 
-    static __device__ __forceinline__ void order(uint32_t (&u)[8]) { T::order(u); }
     static __device__ __forceinline__ void fetch(const char * x, const uint32_t b, const int lane, raw & w) {
         uint32_t o[T::np];
         T::start(b, lane, o);
@@ -338,7 +325,6 @@ template <> struct wide_type<GGML_TYPE_Q2_K> : wide_base<GGML_TYPE_Q2_K> {
     static constexpr int   size  = 0;
     static constexpr float scale = 1.0f/127;
 
-    static __device__ __forceinline__ void order(uint32_t (&)[8]) {}
     // the largest absolute value that d and n can give
     static __device__ __forceinline__ float bound(const float d, const float n) {
         return fmaxf(fmaxf(fabsf(45*d), fabsf(15*n)), fmaxf(fabsf(45*d - 15*n), 1e-9f));
@@ -393,62 +379,6 @@ template <> struct wide_type<GGML_TYPE_Q2_0> : wide_base<GGML_TYPE_Q2_0> {
     }
 };
 
-template <ggml_type type>
-static __global__ void tiles_wide_src1(const float * __restrict__ x, char * __restrict__ y, const int nblocks, const int ncols, const int ncols_pad, const int64_t stride_x, const size_t stride_y) {
-    // a lane has a block of 32 values, 8 lanes have the 256 values of a sum of scales
-    const int i   = blockDim.x*(blockDim.y*blockIdx.x + threadIdx.y) + threadIdx.x;
-    const int col = i/nblocks;
-    const int b   = i % nblocks;
-
-    float v[32];
-#pragma unroll
-    for (int k = 0; k < 8; ++k) {
-        const float4 f = col < ncols ? ((const float4 *) (x + col*stride_x + 32*b))[k] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        v[4*k + 0] = f.x;
-        v[4*k + 1] = f.y;
-        v[4*k + 2] = f.z;
-        v[4*k + 3] = f.w;
-    }
-    float amax = 0.0f;
-#pragma unroll
-    for (int k = 0; k < 32; ++k) {
-        amax = fmaxf(amax, fabsf(v[k]));
-    }
-    const float inv = amax > 0.0f ? 127.0f/amax : 0.0f;
-    uint32_t u[8];
-#pragma unroll
-    for (int k = 0; k < 8; ++k) {
-        u[k] = 0;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            u[k] |= ((uint32_t) (int) roundf(v[4*k + j]*inv) & 0xFF) << 8*j;
-        }
-    }
-    wide_type<type>::order(u);
-
-    const half scale = __float2half(amax/127.0f);
-    float sum = __half2float(scale);
-    sum += __shfl_xor_sync(0xffffffff, sum, 1);
-    sum += __shfl_xor_sync(0xffffffff, sum, 2);
-    sum += __shfl_xor_sync(0xffffffff, sum, 4);
-
-    if (col >= ncols_pad) {
-        return;
-    }
-    const int g = (col % WIDE_COLS)/8;
-    const int m = col % 8;
-    char * group = y + (size_t) (col/WIDE_COLS)*stride_y;
-    char * step  = group + (size_t) (b/2)*WIDE_STEP;
-#pragma unroll
-    for (int c = 0; c < 4; ++c) {
-        *(uint2 *) (step + 512*g + 16*(4*m + c) + 8*(b % 2)) = make_uint2(u[2*c], u[2*c + 1]);
-    }
-    *(half *) (step + WIDE_VALUES + 32*g + 8*(m/2) + 4*(b % 2) + 2*(m % 2)) = scale;
-    if (b % 8 == 0) {
-        *(float *) (group + wide_offsets(32*(int64_t) nblocks) + (size_t) (b/8)*256 + 32*g + 4*m) = TILE_BIAS_F*sum;
-    }
-}
-
 // A task is 64*NR rows and 64*8/NR columns. The blocks take whole tasks by turns, then all of them share the last ones: each takes about the same number of chunks.
 struct wide_work {
     int      nchunks; // of 256 values
@@ -471,6 +401,330 @@ static __device__ __forceinline__ int wide_share(const wide_work & wk, const int
     return (wk.ntasks - wk.nwhole)*wk.nchunks*block/nblocks;
 }
 
+template <ggml_type type>
+static __device__ __forceinline__ void wide_table(char * table, const tile_lines * lines) {
+    typedef tile_type<type> T;
+    typedef wide_type<type> F;
+    if constexpr (T::mode == TILE_LINES) {
+        for (int i = 32*threadIdx.y + threadIdx.x; i < 256; i += 32*WIDE_WARPS) {
+            F::line(table, i, lines->v[i]);
+        }
+    }
+    if constexpr (T::mode == TILE_PLAIN) {
+        for (int i = 32*threadIdx.y + threadIdx.x; i < F::size/4; i += 32*WIDE_WARPS) {
+            ((uint32_t *) table)[i] = T::table(i);
+        }
+    }
+}
+
+// the chunks of a block: whole tasks by turns, then its share of the others
+struct wide_part {
+    int task, first, last;
+};
+
+static __device__ __forceinline__ bool wide_next(const wide_work & wk, int & whole, int & pos, const int stop, wide_part & part) {
+    if (whole < wk.nwhole) {
+        part   = { whole, 0, wk.nchunks };
+        whole += gridDim.x;
+        return true;
+    }
+    if (pos < stop) {
+        const int task = pos/wk.nchunks;
+        part.first = pos - task*wk.nchunks;
+        part.last  = min(wk.nchunks, part.first + stop - pos);
+        part.task  = task + wk.nwhole;
+        pos += part.last - part.first;
+        return true;
+    }
+    return false;
+}
+
+// the same for the part number n of the block
+static __device__ __forceinline__ bool wide_task(const wide_work & wk, const int n, wide_part & part) {
+    const int whole = blockIdx.x + n*gridDim.x;
+    if (whole < wk.nwhole) {
+        part = { whole, 0, wk.nchunks };
+        return true;
+    }
+    const int nw   = max(0, (int) (wk.nwhole - blockIdx.x + gridDim.x - 1)/(int) gridDim.x);
+    const int pos  = wide_share(wk, blockIdx.x, gridDim.x);
+    const int stop = wide_share(wk, blockIdx.x + 1, gridDim.x);
+    const int task = pos/wk.nchunks + n - nw;
+    part.task  = task + wk.nwhole;
+    part.first = max(pos - task*wk.nchunks, 0);
+    part.last  = min(stop - task*wk.nchunks, wk.nchunks);
+    return part.first < part.last;
+}
+
+// the compiler moves no instructions over this one
+static __device__ __forceinline__ void wide_wall() {
+    asm volatile("pmevent 0;");
+}
+
+// 64 rows and 512 columns for a block, one step of 64 values in the loop, so it fits into the instruction cache.
+// All loads of a warp from the card memory share one scoreboard, a wait for one of them is a wait for all: so they come in groups between two walls, right after the wait for the group before.
+template <ggml_type type>
+__launch_bounds__(32*WIDE_WARPS, 1)
+static __global__ void mul_mat_q_tiles_full(const char * __restrict__ x, const char * __restrict__ y, float * __restrict__ dst, const wide_work wk) {
+    typedef tile_type<type> T;
+    typedef wide_type<type> F;
+    constexpr int G = WIDE_G, N = WIDE_N, STEP = WIDE_STEP<64>;
+    constexpr uint32_t BYTES = F::size, RATIOS = BYTES + 4*4096, FACTORS = RATIOS + 256;
+
+    extern __shared__ __align__(16) char smem[];
+    wide_table<type>(smem, wk.lines);
+
+    // the compiler does not know that these are constants, so it keeps the pair in registers
+    const uint32_t bias0 = TILE_BIAS + (threadIdx.x >> 6);
+    const uint32_t bias1 = TILE_BIAS + (threadIdx.x >> 7);
+
+    // products: columns 8*j + 2*c and the next one, rows 16*e + 2*m and the next one
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int m    = lane >> 2;
+    const int c    = lane & 3;
+
+    // decoding: phase ph of 256 values, rows 16*rg + 2*m and the next one, block b of 32 values
+    const int ph = warp >> 2;
+    const int rg = warp & 3;
+    const int b  = 4*ph + c;
+    tile_lane a;
+    a.bits = 16*(lane & 1);
+    a.addr = 0;
+    T::lane(lane, a);
+    // the parts of 8 values differ in the bits 3 and 4 of the address, the two rows in bit 8
+    const uint32_t place = BYTES + 4096*(b >> 1) + (2048 + 256)*(b & 1) + 512*rg + 8*lane;
+
+    wide_part part;
+    for (int n = 0; wide_task(wk, n, part); ++n) {
+        int tc   = part.task/wk.nrows;
+        int row0 = WIDE_ROWS*(part.task - tc*wk.nrows);
+        const uint32_t tile = (uint32_t) (row0 + 16*rg + 4*(m >> 1))*wk.stride_row;
+
+        const char * group = y + (size_t) (tc*WIDE_WARPS + warp)*wk.stride_y;
+        const char * yv    = group + (size_t) part.first*(4*STEP) + 16*lane;
+        const char * ys    = group + (size_t) part.first*(4*STEP) + WIDE_VALUES + 4*c;
+        const char * yo    = group + wk.offsets + (size_t) part.first*256 + 8*c;
+
+        float sum[N][G][2];
+#pragma unroll
+        for (int j = 0; j < N; ++j) {
+#pragma unroll
+            for (int g = 0; g < G; ++g) {
+                sum[j][g][0] = 0.0f;
+                sum[j][g][1] = 0.0f;
+            }
+        }
+
+        typename F::raw w;
+        if (b == 0) {
+            *(float2 *) (smem + FACTORS + 64*rg + 8*m) = make_float2(0.0f, 0.0f);
+        }
+        const auto fetch = [&](const int chunk) {
+            const uint32_t n = 8*chunk + b;
+            F::fetch(x, tile + (n >> 4)*T::bytes, 16*(m & 1) + (n & 15), w);
+        };
+        const auto put = [&](auto k_, auto h_, const uint4 & e) {
+            constexpr int k = decltype(k_)::v, h = decltype(h_)::v;
+            uint32_t v[8];
+            F::template values<k, h>(w, a, e, v);
+            *(uint2 *) (smem + (place ^ (256*k + 16*h + 0))) = make_uint2(v[4*h + 0], v[4*h + 1]);
+            *(uint2 *) (smem + (place ^ (256*k + 16*h + 8))) = make_uint2(v[4*h + 2], v[4*h + 3]);
+        };
+        // the first block of 256 values also has the ratio of the factors of the 256 values before and of these
+        const auto decode = [&]() {
+            const uint4 e00 = F::template look<0, 0>(w, a, smem);
+            const uint4 e01 = F::template look<0, 1>(w, a, smem);
+            const uint4 e10 = F::template look<1, 0>(w, a, smem);
+            const uint4 e11 = F::template look<1, 1>(w, a, smem);
+            put(wide_tag<0>{}, wide_tag<0>{}, e00);
+            put(wide_tag<0>{}, wide_tag<1>{}, e01);
+            put(wide_tag<1>{}, wide_tag<0>{}, e10);
+            put(wide_tag<1>{}, wide_tag<1>{}, e11);
+            if (b == 0) {
+                float f0 = F::factor(w, a, 0);
+                float f1 = F::factor(w, a, 1);
+                f0 = f0 == 0.0f ? 1e-9f : f0;
+                f1 = f1 == 0.0f ? 1e-9f : f1;
+                const float2 old = *(const float2 *) (smem + FACTORS + 64*rg + 8*m);
+                *(float2 *) (smem + RATIOS  + 64*rg + 8*m) = make_float2(old.x*wide_rcp(f0), old.y*wide_rcp(f1));
+                *(float2 *) (smem + FACTORS + 64*rg + 8*m) = make_float2(f0, f1);
+            }
+        };
+
+        // the inputs of 4 groups of columns: one set is in use while the other one loads
+        uint4    qv[2][4];
+        uint32_t qs[2][4];
+        float2   qo[N];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            qv[0][i] = *(const uint4    *) (yv + 512*i);
+            qs[0][i] = *(const uint32_t *) (ys + 16*i);
+        }
+        const auto offsets = [&]() {
+#pragma unroll
+            for (int j = 0; j < N; ++j) {
+                qo[j] = *(const float2 *) (yo + 32*j);
+            }
+            yo += 256;
+        };
+        offsets();
+        fetch(part.first);
+        __syncthreads(); // the table is complete, and all warps have read the ratios of the last task
+        if (ph == 0) {
+            decode();
+        }
+
+        uint4 av[G];
+        const auto load = [&](const int st, const int h) {
+            const uint32_t o = BYTES + 4096*st + 8*(lane ^ (2*(st & 1)));
+#pragma unroll
+            for (int g = 4*h; g < 4*h + 4; ++g) {
+                // two loads of 8 bytes are faster than one of 16
+                const uint2 a0 = *(const uint2 *) (smem + o + 256*g);
+                const uint2 a1 = *(const uint2 *) (smem + (o ^ 8) + 256*g + 2048);
+                av[g] = make_uint4(a0.x, a0.y, a1.x, a1.y);
+            }
+        };
+
+        const int end = 4*part.last;
+#pragma unroll 1
+        for (int u = 4*part.first; u < end; ++u) {
+            const int  st    = u & 3;
+            const bool begin = (st & 1) == 0;
+            if (begin) {
+                __syncthreads(); // the bytes of these two steps are complete, no warp needs the ones of the two steps before
+                if (st == 0) {
+                    // the sums get the factor of these 256 values and lose the bias of all products with them
+                    float rr[G];
+#pragma unroll
+                    for (int e = 0; e < G/2; ++e) {
+                        const float2 r = *(const float2 *) (smem + RATIOS + 64*e + 8*m);
+                        rr[2*e + 0] = r.x;
+                        rr[2*e + 1] = r.y;
+                    }
+#pragma unroll
+                    for (int j = 0; j < N; ++j) {
+#pragma unroll
+                        for (int g = 0; g < G; ++g) {
+                            sum[j][g][0] = fmaf(sum[j][g][0], rr[g], -qo[j].x);
+                            sum[j][g][1] = fmaf(sum[j][g][1], rr[g], -qo[j].y);
+                        }
+                    }
+                }
+                if (st >> 1 != ph) {
+                    decode();
+                }
+                load(st, 0);
+                load(st, 1);
+            }
+            // 64 values: the products of 8 groups of columns with two halves of 4 groups of rows each. The sums of a half are scaled between the products of the next one
+            uint32_t t[2][4][2];
+            float    s[2][2];
+            const auto half = [&](auto half_) {
+                constexpr int i = decltype(half_)::v;
+                constexpr int j = i/2, h = i % 2, j1 = i > 0 ? (i - 1)/2 : 0;
+                constexpr int set = i/8 % 2; // of the inputs
+                if constexpr (i == 9) {
+                    if (st == 3) {
+                        wide_wall();
+                        offsets();
+                        wide_wall();
+                    }
+                }
+                if constexpr (i == 1) {
+                    if (begin && st >> 1 == ph) {
+                        wide_wall();
+                        fetch(min((u >> 2) + 1, part.last - 1)); // after the last chunk the same weights once more, that does not change the factors
+                        wide_wall();
+                    }
+                }
+                if constexpr (i == 2*N - 1) {
+                    if (begin) {
+                        load(st + 1, 0);
+                    }
+                }
+                if constexpr (i == 2*N) {
+                    if (begin) {
+                        load(st + 1, 1);
+                    }
+                }
+                if constexpr (i < 2*N && h == 0) {
+                    s[j % 2][0] = tile_as_float(qs[set][j % 4] << 16);
+                    s[j % 2][1] = tile_as_float(qs[set][j % 4] & 0xFFFF0000u);
+                }
+                if constexpr (i < 2*N && i % 8 == 1) {
+                    wide_wall();
+#pragma unroll
+                    for (int l = 0; l < 4; ++l) {
+                        const int k = 4*(i/8) + 4 + l;
+                        qv[1 - set][l] = *(const uint4    *) (yv + (k < N ? 512*k : STEP + 512*(k - N)));
+                        qs[1 - set][l] = *(const uint32_t *) (ys + (k < N ? 16*k  : STEP + 16*(k - N)));
+                    }
+                    wide_wall();
+                }
+                const uint4 q = qv[set][j % 4];
+#pragma unroll
+                for (int k = 0; k < 16; ++k) {
+                    const int g = k % 4, r = k/4;
+                    if constexpr (i < 2*N) {
+                        const uint4    ag = av[4*h + g];
+                        const uint32_t a1 = r == 0 ? ag.x : r == 1 ? ag.y : r == 2 ? ag.z : ag.w;
+                        const uint32_t b1 = r == 0 ? q.x  : r == 1 ? q.y  : r == 2 ? q.z  : q.w;
+                        uint32_t (&tg)[2] = t[h][g];
+                        if (r == 0) {
+                            wide_mma(tg, a1, b1, bias0, bias1);
+                        } else {
+                            const uint32_t t0 = tg[0], t1 = tg[1];
+                            wide_mma(tg, a1, b1, t0, t1);
+                        }
+                    }
+                    if (i > 0 && k % 2 == 0) {
+                        const int g1 = k/4, o = (k/2) % 2;
+                        sum[j1][4*(1 - h) + g1][o] = fmaf(tile_as_float(t[1 - h][g1][o]), s[j1 % 2][o], sum[j1][4*(1 - h) + g1][o]);
+                    }
+                }
+            };
+            half(wide_tag<0>{});  half(wide_tag<1>{});  half(wide_tag<2>{});  half(wide_tag<3>{});
+            half(wide_tag<4>{});  half(wide_tag<5>{});  half(wide_tag<6>{});  half(wide_tag<7>{});
+            half(wide_tag<8>{});  half(wide_tag<9>{});  half(wide_tag<10>{}); half(wide_tag<11>{});
+            half(wide_tag<12>{}); half(wide_tag<13>{}); half(wide_tag<14>{}); half(wide_tag<15>{});
+            half(wide_tag<16>{});
+            yv += STEP;
+            ys += STEP;
+        }
+
+        if (b == 0) {
+            const float2 old = *(const float2 *) (smem + FACTORS + 64*rg + 8*m);
+            *(float2 *) (smem + RATIOS + 64*rg + 8*m) = make_float2(old.x*F::scale, old.y*F::scale);
+        }
+        __syncthreads();
+        // the compiler shall compute these again, so that they need no registers in the loop
+        asm volatile("mov.u32 %0, %0;" : "+r"(n));
+        wide_task(wk, n, part);
+        tc   = part.task/wk.nrows;
+        row0 = WIDE_ROWS*(part.task - tc*wk.nrows);
+        const int     row    = 2*m;
+        const int     col    = WIDE_COLS*warp + 2*c;
+        const int64_t stride = part.first > 0 ? WIDE_ROWS : wk.stride_dst;
+        float *       out    = part.first > 0 ? wk.parts + blockIdx.x*WIDE_SUMS : dst + WIDE_COLS*WIDE_WARPS*tc*wk.stride_dst + row0;
+#pragma unroll
+        for (int e = 0; e < G/2; ++e) {
+            const float2 r = *(const float2 *) (smem + RATIOS + 64*e + 8*m);
+#pragma unroll
+            for (int j = 0; j < N; ++j) {
+#pragma unroll
+                for (int o = 0; o < 2; ++o) {
+                    const int cj = col + 8*j + o;
+                    if (WIDE_COLS*WIDE_WARPS*tc + cj < wk.ncols) {
+                        *(float2 *) (out + cj*stride + row + 16*e) = make_float2(sum[j][2*e][o]*r.x, sum[j][2*e + 1][o]*r.y);
+                    }
+                }
+            }
+        }
+    }
+}
+
 // U: how many blocks of 32 values of two rows a lane decodes at once, all lanes together 256/NR*U values of the rows of the block.
 // They are decoded between the products of the last step with the ones before them, because then all warps have those in registers.
 template <ggml_type type, int NR, int U>
@@ -480,12 +734,13 @@ static __global__ void mul_mat_q_tiles(const char * __restrict__ x, const char *
     typedef wide_type<type> F;
     constexpr int G = WIDE_G, N = WIDE_N;
     constexpr int NC    = WIDE_WARPS/NR;
-    constexpr int AHEAD = NR == 1 || NR == 4 ? 3 : 2;                     // the inputs are loaded so many groups of columns before their products
+    constexpr int AHEAD = NR == 4 ? 3 : 2;                                // the inputs are loaded so many groups of columns before their products
     constexpr int STEPS = 4*U/NR;                                         // steps of 64 values that are decoded at once
     constexpr int PARTS = 4/STEPS;                                        // so many times for 256 values
     constexpr int NP    = 8/NR;                                           // lanes with the same two rows
     constexpr int FIRST = STEPS == 1 ? N : 0, EACH = (2*N - FIRST)/(4*U); // the decoding starts at this half of a group of columns, a part of 16 values takes EACH
-    static_assert(STEPS >= 1 && STEPS <= 4);
+    constexpr int STEP  = WIDE_STEP<32>;
+    static_assert(STEPS >= 1 && STEPS <= 2);
 
     extern __shared__ __align__(16) char smem[];
     char * table  = smem;
@@ -494,16 +749,7 @@ static __global__ void mul_mat_q_tiles(const char * __restrict__ x, const char *
 
     const int lane = threadIdx.x;
     const int warp = threadIdx.y;
-    if constexpr (T::mode == TILE_LINES) {
-        for (int i = 32*warp + lane; i < 256; i += 32*WIDE_WARPS) {
-            F::line(table, i, wk.lines->v[i]);
-        }
-    }
-    if constexpr (T::mode == TILE_PLAIN) {
-        for (int i = 32*warp + lane; i < F::size/4; i += 32*WIDE_WARPS) {
-            ((uint32_t *) table)[i] = T::table(i);
-        }
-    }
+    wide_table<type>(table, wk.lines);
 
     // the compiler does not know that these are constants, so it keeps the pair in registers
     const uint32_t bias0 = TILE_BIAS + (threadIdx.x >> 6);
@@ -533,26 +779,16 @@ static __global__ void mul_mat_q_tiles(const char * __restrict__ x, const char *
     int       whole = blockIdx.x;
     int       pos   = wide_share(wk, blockIdx.x, gridDim.x);
     const int stop  = wide_share(wk, blockIdx.x + 1, gridDim.x);
-    while (whole < wk.nwhole || pos < stop) {
-        int task  = whole;
-        int first = 0;
-        int last  = wk.nchunks;
-        if (whole < wk.nwhole) {
-            whole += gridDim.x;
-        } else {
-            task  = pos/wk.nchunks;
-            first = pos - task*wk.nchunks;
-            last  = min(last, first + stop - pos);
-            pos  += last - first;
-            task += wk.nwhole;
-        }
-        const int      tc   = task/wk.nrows;
-        const int      row0 = WIDE_ROWS*NR*(task - tc*wk.nrows);
-        const uint32_t tile = (uint32_t) (row0 + 4*(P >> 1))*wk.stride_row;
+    wide_part chunks;
+    while (wide_next(wk, whole, pos, stop, chunks)) {
+        const int      first = chunks.first;
+        const int      tc    = chunks.task/wk.nrows;
+        const int      row0  = WIDE_ROWS*NR*(chunks.task - tc*wk.nrows);
+        const uint32_t tile  = (uint32_t) (row0 + 4*(P >> 1))*wk.stride_row;
 
         const char * group = y + (size_t) (tc*NC + gc)*wk.stride_y;
-        const char * yv    = group + (size_t) first*(4*WIDE_STEP) + 16*lane;
-        const char * ys    = group + (size_t) first*(4*WIDE_STEP) + WIDE_VALUES + 8*c;
+        const char * yv    = group + (size_t) first*(4*STEP) + 16*lane;
+        const char * ys    = group + (size_t) first*(4*STEP) + WIDE_VALUES + 8*c;
         const char * yo    = group + wk.offsets + (size_t) first*256 + 8*c;
 
         float sum[N][G][2];
@@ -661,8 +897,8 @@ static __global__ void mul_mat_q_tiles(const char * __restrict__ x, const char *
                 }
                 if constexpr (i < 2*N && h == 0) {
                     constexpr int k = j + AHEAD;
-                    qv[AHEAD] = *(const uint4 *) (yv + (k < N ? 512*k : WIDE_STEP + 512*(k - N)));
-                    qs[AHEAD] = *(const uint2 *) (ys + (k < N ? 32*k : WIDE_STEP + 32*(k - N)));
+                    qv[AHEAD] = *(const uint4 *) (yv + (k < N ? 512*k : STEP + 512*(k - N)));
+                    qs[AHEAD] = *(const uint2 *) (ys + (k < N ? 32*k : STEP + 32*(k - N)));
                     if constexpr ((k < N && begin) || (k >= N && end)) {
                         qo[AHEAD] = *(const float2 *) (yo + 32*(k % N));
                     }
@@ -710,8 +946,8 @@ static __global__ void mul_mat_q_tiles(const char * __restrict__ x, const char *
             half(wide_tag<8>{});  half(wide_tag<9>{});  half(wide_tag<10>{}); half(wide_tag<11>{});
             half(wide_tag<12>{}); half(wide_tag<13>{}); half(wide_tag<14>{}); half(wide_tag<15>{});
             half(wide_tag<16>{});
-            yv += WIDE_STEP;
-            ys += WIDE_STEP;
+            yv += STEP;
+            ys += STEP;
             if constexpr (begin) {
                 yo += 256;
             }
@@ -735,7 +971,7 @@ static __global__ void mul_mat_q_tiles(const char * __restrict__ x, const char *
         put_factors();
         __syncthreads();
 
-        const int  nparts = last*PARTS;
+        const int  nparts = chunks.last*PARTS;
         const auto part   = [&](auto part_, const int i) {
             constexpr int  n   = decltype(part_)::v;
             constexpr bool end = n == PARTS - 1;
@@ -752,19 +988,13 @@ static __global__ void mul_mat_q_tiles(const char * __restrict__ x, const char *
             load(0, 1);
             step(wide_tag<n == 0>{}, wide_tag<end && STEPS == 1>{}, wide_tag<0>{}, next);
             if constexpr (STEPS > 1) {
-                step(wide_tag<0>{}, wide_tag<end && STEPS == 2>{}, wide_tag<1>{}, next);
-            }
-            if constexpr (STEPS > 2) {
-                step(wide_tag<0>{}, wide_tag<0>{},   wide_tag<2>{}, next);
-                step(wide_tag<0>{}, wide_tag<end>{}, wide_tag<3>{}, next);
+                step(wide_tag<0>{}, wide_tag<end>{}, wide_tag<1>{}, next);
             }
             __syncthreads();
         };
         for (int i = first*PARTS; i < nparts; i += PARTS) {
             part(wide_tag<0>{}, i);
-            if constexpr (PARTS > 1) {
-                part(wide_tag<1>{}, i + 1);
-            }
+            part(wide_tag<1>{}, i + 1);
             if constexpr (PARTS > 2) {
                 part(wide_tag<2>{}, i + 2);
                 part(wide_tag<3>{}, i + 3);
@@ -841,7 +1071,7 @@ bool ggml_cuda_tiles_wide(const ggml_tensor * src0, const ggml_tensor * src1, co
 }
 
 size_t ggml_cuda_tiles_wide_size(const ggml_tensor * src1) {
-    return (src1->ne[1] + WIDE_COLS - 1)/WIDE_COLS*wide_stride(src1->ne[0]) + WIDE_STEP; // the last loads are for a step after the end
+    return (src1->ne[1] + WIDE_COLS - 1)/WIDE_COLS*wide_stride(src1->ne[0]) + WIDE_STEP<32>; // the last loads are for a step after the end
 }
 
 size_t ggml_cuda_tiles_wide_parts(const int device) {
@@ -858,32 +1088,30 @@ void ggml_cuda_mul_mat_tiles_wide(ggml_backend_cuda_context & ctx, const ggml_te
     const size_t  stride  = wide_stride(nval);
     cudaStream_t  stream  = ctx.stream();
 
-    ggml_cuda_pool_alloc<char>  y    (ctx.pool(), ggml_cuda_tiles_wide_size(src1));
+    // src1 as int8 rows
+    const char * y = ggml_cuda_wide_rows(dst, stream);
+    ggml_cuda_pool_alloc<char> own(ctx.pool());
+    if (y == nullptr) {
+        own.alloc(ggml_cuda_tiles_wide_size(src1));
+        ggml_cuda_wide_convert(src1, own.get(), 1 << wide_order(src0->type), stream);
+        y = own.get();
+    }
     ggml_cuda_pool_alloc<float> parts(ctx.pool(), ggml_cuda_tiles_wide_parts(ctx.device)/sizeof(float));
 
     wide_dispatch(src0->type, [&](auto t) {
         constexpr ggml_type type = decltype(t)::value;
-        {
-            constexpr int warps = 8;
-            const int nblocks = (int) (nval/32);
-            const int n       = nblocks*ngroups*WIDE_COLS;
-            ggml_cuda_kernel_launch(tiles_wide_src1<type>, ggml_cuda_kernel_launch_params(dim3((n + 32*warps - 1)/(32*warps)), dim3(32, warps, 1), 0, stream),
-                (const float *) src1->data, y.get(), nblocks, ncols, ngroups*WIDE_COLS, (int64_t) (src1->nb[1]/sizeof(float)), stride);
-        }
-
         wide_work wk;
         wk.nchunks    = (int) (nval/256);
         wk.stride_dst = dst->nb[1]/sizeof(float);
         wk.stride_y   = stride;
-        wk.offsets    = wide_offsets(nval);
         wk.stride_row = (uint32_t) src0->nb[1];
         wk.lines      = ggml_cuda_tiles_lines(type);
         wk.parts      = parts.get();
 
-        const auto launch = [&](auto nr, auto u, const int first, const int n) {
+        const auto launch = [&](auto kernel, auto nr, auto u, const int first, const int n) {
             constexpr int NR = decltype(nr)::v, U = decltype(u)::v, NC = WIDE_WARPS/NR;
-            const auto kernel = mul_mat_q_tiles<type, NR, U>;
-            const int  smem   = wide_type<type>::size + (4096*(4*U/NR) + 256)*NR;
+            const int smem = wide_type<type>::size + (4096*(4*U/NR) + 256)*NR + (NR == 1 ? 256 : 0);
+            wk.offsets = NR == 1 ? wide_offsets<64>(nval) : wide_offsets<32>(nval);
             wk.nrows  = (int) (nrows/(NR*WIDE_ROWS));
             wk.ntasks = wk.nrows*(n/NC);
             wk.ncols  = ncols - first*WIDE_COLS;
@@ -892,21 +1120,22 @@ void ggml_cuda_mul_mat_tiles_wide(ggml_backend_cuda_context & ctx, const ggml_te
             float * out = (float *) dst->data + first*WIDE_COLS*wk.stride_dst;
             CUDA_SET_SHARED_MEMORY_LIMIT(kernel, smem);
             ggml_cuda_kernel_launch(kernel, ggml_cuda_kernel_launch_params(dim3(nsm), dim3(32, WIDE_WARPS, 1), smem, stream),
-                (const char *) src0->data, (const char *) y.get() + first*stride, out, wk);
+                (const char *) src0->data, y + first*stride, out, wk);
             if (wk.nwhole < wk.ntasks) {
                 constexpr int warps = 8;
                 ggml_cuda_kernel_launch(tiles_wide_add, ggml_cuda_kernel_launch_params(dim3((wk.ntasks - wk.nwhole)*(WIDE_SUMS/4/(32*warps))), dim3(32, warps, 1), 0, stream),
                     out, wk, NR*WIDE_ROWS, nsm);
             }
         };
-        int first = 0;
+        const int nfull = wide_full_groups(ncols);
+        if (nfull > 0) {
+            launch(mul_mat_q_tiles_full<type>, wide_tag<1>{}, wide_tag<1>{}, 0, nfull);
+        }
+        int first = nfull;
         const auto take = [&](auto nr, auto u, const int n) {
-            launch(nr, u, first, n);
+            launch(mul_mat_q_tiles<type, decltype(nr)::v, decltype(u)::v>, nr, u, first, n);
             first += n;
         };
-        if (ngroups >= 8) {
-            take(wide_tag<1>{}, wide_tag<1>{}, ngroups/8*8);
-        }
         if (ngroups & 4) {
             take(wide_tag<2>{}, wide_tag<1>{}, 4);
         }

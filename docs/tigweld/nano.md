@@ -40,7 +40,22 @@ llama.cpp f81a5a7, the base of this fork, on the same PC on December 27 and 29, 
 
 So the first one is the best for writing and for reading. The runs of December 29 wrote 256 tokens, only 128 with `-ub 2048` and 64 with `-ub 4096`. With the share and `-ub 4096 -b 4096` it read the first 8,192 tokens at 132 tok/s, so we stopped that run.
 
-One chat that grows to a million tokens, December 28, 2026. Each row adds public source text with 8 hidden facts, then asks for up to 12 of the facts hidden so far (a random choice), and then plays an agent with ten turns. One run:
+One chat that grows from 4K to 1M tokens, December 30, 2026, with the same start script and `bench.py --grow`. Each row adds source code of this repository and then asks three questions, one after the other, with 512 tokens per answer. The answers are left out of the chat again. The reading speed is for the new tokens of the row only, and the first row is the first request after the start. One run:
+
+| tokens in the chat | new tokens | reads them, tok/s | writes, tok/s | ms per step |
+|---|---|---|---|---|
+| 4,136 | 4,136 | 1,076 | 83.0, 93.4, 93.1 | 21.3, 19.1, 16.1 |
+| 32,817 | 28,699 | 2,032 | 90.7, 95.1, 94.9 | 17.3, 17.8, 17.9 |
+| 65,594 | 32,795 | 1,925 | 91.8, 97.9, 94.7 | 16.7, 17.8, 16.8 |
+| 92,227 | 26,651 | 2,027 | 90.3, 99.3, 98.5 | 16.4, 19.2, 16.8 |
+| 131,148 | 38,939 | 1,938 | 88.4, 95.2, 101.2 | 16.7, 17.0, 17.8 |
+| 163,925 | 32,795 | 1,895 | 86.8, 90.6, 90.4 | 17.8, 19.6, 19.4 |
+| 217,182 | 53,275 | 1,856 | 85.4, 94.5, 82.3 | 17.5, 19.9, 19.8 |
+| 262,247 | 45,083 | 1,627 | 80.0, 83.3, 86.4 | 18.3, 18.3, 18.1 |
+| 524,400 | 262,171 | 1,386 | 68.6, 74.7, 79.0 | 22.6, 22.9, 21.2 |
+| 1,040,121 | 515,739 | 1,052 | 54.0, 61.4, 58.4 | 28.0, 35.1, 27.7 |
+
+An earlier chat that grows to a million tokens, December 28, 2026. Each row adds public source text with 8 hidden facts, then asks for up to 12 of the facts hidden so far (a random choice), and then plays an agent with ten turns. One run:
 
 | tokens in the chat | reads the new part | writes, answers | writes, agent | facts right |
 |---|---|---|---|---|

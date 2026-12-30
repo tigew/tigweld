@@ -409,6 +409,8 @@ llama_build_and_test(test-cuda-pages.cpp LINK ggml)
 llama_build_and_test(test-cuda-loan.cpp LINK ggml)
 # weights in another order for matmuls with few columns, skipped without a device that has them
 llama_build_and_test(test-cuda-tiles.cpp LINK ggml)
+# matmuls with many columns that share the 8-bit rows of their input, skipped without a device that has tiles
+llama_build_and_test(test-cuda-ffn-read.cpp LINK ggml)
 # attention over many K/V cells, skipped without a device that has the kernel
 llama_build_and_test(test-cuda-attn-long.cpp LINK ggml)
 # neurons of an FFN on the CPU, skipped without AVX2

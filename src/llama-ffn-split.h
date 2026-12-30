@@ -140,6 +140,7 @@ private:
     void set_level(int id);
     void place_dev(int id);
     std::vector<region> make_loan(size_t size);
+    void look_at_loan();
     void set_extra(int il, const std::array<int64_t, 2> & n);
     bool in_tail   (const place & x) const;
     void limit_tail(const ggml_gallocr_graph_range & range, int64_t n_tokens);
@@ -188,7 +189,10 @@ private:
 
     const ggml_backend_cuda_loan_i * loan = nullptr;
     int64_t t_loan_look  = 0; // of the last look at the loan
-    int64_t t_loan_bring = 0; // of the last try to get parts back
+    int64_t t_loan_back  = 0; // when the last part came back
+    int64_t t_loan_wait  = 1000*1000; // from then on until the next part may come back
+    int64_t n_loan_steps = 0; // since the last part came back
+    bool    loan_judge   = false; // not known yet if it stays long enough
 
     size_t   slot    = 0;
     ggml_backend_buffer_t buf_ring = nullptr;

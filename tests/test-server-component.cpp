@@ -9,6 +9,8 @@
 #include "../tools/server/server-slot-sched.h"
 #include "../tools/server/server-task.h"
 
+#include "base64.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -1514,6 +1516,37 @@ static void test_json_helpers(testing & t) {
         t.assert_true("not obj",  !res.contains("x/y"));
         t.assert_equal("count", (size_t) 3, res.size());
     });
+
+    t.test("long strings", [](testing & t) {
+        const std::string plain(70000, 'A');
+        const std::string utf8 = plain + "\xc3\xa9";
+
+        // { name, start of the text }: strings with escapes, bytes above 0x7f and long keys are parsed as usual
+        const std::vector<std::pair<std::string, std::string>> cases = {
+            { "values",   "{" },
+            { "long key", "{\"" + plain + "\": 1, " },
+        };
+        for (const auto & [name, start] : cases) {
+            const std::string text = start +
+                "\"a\": [\"x\", \"" + plain + "\", {\"b\": \"" + plain + "\\n\\\"\"}], "
+                "\"c\": \"" + utf8 + "\", \"d\": \"\\\\\", \"e\": \"" + plain + "B\", \"f\": \"\"}";
+            const json js = json::parse(text);
+            t.assert_true(name + ": in an array", js.at("a").at(1).get<std::string>() == plain);
+            t.assert_true(name + ": escapes",     js.at("a").at(2).at("b").get<std::string>() == plain + "\n\"");
+            t.assert_true(name + ": utf-8",       js.at("c").get<std::string>() == utf8);
+            t.assert_true(name + ": backslash",   js.at("d").get<std::string>() == "\\");
+            t.assert_true(name + ": last",        js.at("e").get<std::string>() == plain + "B");
+            t.assert_true(name + ": empty",       js.at("f").get<std::string>().empty());
+
+            bool thrown = false;
+            try {
+                json::parse(text + "x");
+            } catch (const std::exception &) {
+                thrown = true;
+            }
+            t.assert_true(name + ": bad text throws", thrown);
+        }
+    });
 }
 
 //
@@ -2055,6 +2088,31 @@ static void test_decision_media_fields(testing & t) {
         error = e.what();
     }
     t.assert_true("audio must be an array: " + error, error.find("\"audio\" must be an array") != std::string::npos);
+}
+
+// base64 of the files in a request
+//
+
+static void test_base64_files(testing & t) {
+    server_decision_context ctx;
+    ctx.type = COMMON_DECISION_TYPE_CLEF_OMNI;
+
+    const auto decode = [&](const std::string & text) {
+        std::vector<raw_buffer> files;
+        ctx.parse_state({{"state", "x"}, {"files", json::array({"data:image/png;base64," + text})}}, files);
+        return std::string(files.at(0).begin(), files.at(0).end());
+    };
+
+    std::string bytes;
+    bool same = true;
+    for (int i = 0; i < 1000; i++) {
+        bytes.push_back((char) (i * 37 + i / 7));
+        same = same && decode(base64::encode(bytes)) == bytes;
+    }
+    t.assert_true("1 to 1000 bytes", same);
+    t.assert_equal("no padding", std::string("ABCDE"), decode("QUJDREU"));
+    t.assert_equal("stops at another character", std::string("ABC"), decode("QUJD\nREVG"));
+    t.assert_equal("stops in a group", std::string("ABCD"), decode("QUJDRE-G"));
 }
 
 // server_decision_context::parse_questions / split_sets of lfm3-d1
@@ -2645,6 +2703,7 @@ int main(int argc, char ** argv) {
     t.test("decision_class_scores",           test_decision_class_scores);
     t.test("decision_ocr_jev_validation",     test_decision_ocr_jev_validation);
     t.test("decision_media_fields",           test_decision_media_fields);
+    t.test("base64_files",                    test_base64_files);
     t.test("decision_d1_number_range",        test_decision_d1_number_range);
     t.test("decision_d1_split_sets",          test_decision_d1_split_sets);
     t.test("decision_depth",                  test_decision_depth);

@@ -30,6 +30,10 @@
 #include <windows.h>
 #endif
 
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
 #if defined(__linux__)
 #include <sys/prctl.h>
 #ifndef PR_THP_DISABLE_EXCEPT_ADVISED
@@ -1022,8 +1026,25 @@ static void server_limit_huge_pages() {
 #endif
 }
 
+// glibc keeps freed blocks of up to 32 MiB for the thread that got them, e.g. the images of a request in each HTTP thread
+// large blocks go back to the system at once with these limits
+static void server_return_freed_memory() {
+#if defined(__GLIBC__)
+    // note: most arrays that are made for each token have at most 4 MiB, they stay in the heap
+    if (!getenv("MALLOC_MMAP_THRESHOLD_")) {
+        mallopt(M_MMAP_THRESHOLD, 4608*1024);
+    }
+    // note: the heap of a thread has at most 64 MiB, it must be able to reach this limit
+    if (!getenv("MALLOC_TRIM_THRESHOLD_")) {
+        mallopt(M_TRIM_THRESHOLD, 16*1024*1024);
+    }
+#endif
+}
+
 int llama_server(int argc, char ** argv) {
     server_role role;
+
+    server_return_freed_memory();
 
     std::setlocale(LC_NUMERIC, "C");
 

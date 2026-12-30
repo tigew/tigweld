@@ -5,10 +5,13 @@
 #define JSON_ASSERT GGML_ASSERT
 #include <nlohmann/json.hpp>
 
+#include <cstring>
 #include <iterator>
 #include <new>
 #include <set>
+#include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 using nlohmann::ordered_json;
@@ -198,11 +201,118 @@ common_json::~common_json() {
     as_json(this).~basic_json();
 }
 
+// a string that is long and needs no decoding, e.g. a file in base64
+struct long_string {
+    size_t idx;  // number of strings before it in the text, keys count too
+    size_t pos;
+    size_t size;
+};
+
+static bool is_plain_ascii(const char * text, size_t size) {
+    uint8_t bad = 0;
+    for (size_t i = 0; i < size; ++i) {
+        const uint8_t c = text[i];
+        bad |= (uint8_t) (c < 0x20) | (uint8_t) (c >= 0x80);
+    }
+    return bad == 0;
+}
+
+static std::vector<long_string> find_long_strings(const std::string & text) {
+    std::vector<long_string> res;
+
+    const char * const end  = text.data() + text.size();
+    const auto         find = [end](const char * p, char c) {
+        return p < end ? (const char *) memchr(p, c, end - p) : nullptr;
+    };
+
+    const char * p = text.data();
+    for (size_t idx = 0; (p = find(p, '"')) != nullptr; ++idx) {
+        const char * begin = ++p;
+        const char * quote = find(p, '"');
+        while (quote) {
+            const char * escape = (const char *) memchr(p, '\\', quote - p);
+            if (!escape) {
+                break;
+            }
+            p = escape + 2;
+            if (quote < p) {
+                quote = find(p, '"');
+            }
+        }
+        if (!quote) {
+            break;
+        }
+        const size_t size = quote - begin;
+        if (p == begin && size >= 4096 && is_plain_ascii(begin, size)) {
+            res.push_back({ idx, (size_t) (begin - text.data()), size });
+        }
+        p = quote + 1;
+    }
+
+    return res;
+}
+
+using json_text_adapter = decltype(nlohmann::detail::input_adapter(std::declval<const std::string &>()));
+
+// builds the tree like the parser of the backing library and puts the long strings back
+struct long_string_builder : nlohmann::detail::json_sax_dom_parser<ordered_json, json_text_adapter> {
+    using base = nlohmann::detail::json_sax_dom_parser<ordered_json, json_text_adapter>;
+
+    const std::string              & text;
+    const std::vector<long_string> & cuts;
+
+    size_t idx    = 0;
+    size_t n_done = 0;
+
+    long_string_builder(ordered_json & out, const std::string & text, const std::vector<long_string> & cuts) :
+        base(out, /* allow_exceptions */ false), text(text), cuts(cuts) {}
+
+    // note: a key is not put back
+    bool key(std::string & val) {
+        idx++;
+        return base::key(val);
+    }
+
+    bool string(std::string & val) {
+        if (n_done < cuts.size() && cuts[n_done].idx == idx) {
+            val.assign(text, cuts[n_done].pos, cuts[n_done].size);
+            n_done++;
+        }
+        idx++;
+        return base::string(val);
+    }
+};
+
+// the parser of the backing library is slow for long strings, so they are cut out of the text and put back into the tree
+// returns false if there are none, or if the text has an error
+static bool parse_long_strings(const std::string & text, ordered_json & out) {
+    if (text.size() < 64*1024) {
+        return false;
+    }
+    const auto cuts = find_long_strings(text);
+    if (cuts.empty()) {
+        return false;
+    }
+
+    std::string rest;
+    size_t      pos = 0;
+    for (const auto & cut : cuts) {
+        rest.append(text, pos, cut.pos - pos);
+        pos = cut.pos + cut.size;
+    }
+    rest.append(text, pos);
+
+    long_string_builder builder(out, text, cuts);
+    return ordered_json::sax_parse(rest, &builder) && builder.n_done == cuts.size();
+}
+
 common_json common_json::parse(const std::string & text) {
     try {
         // the assignment moves the parsed tree in, it does not copy
         common_json out;
-        as_json(&out) = ordered_json::parse(text);
+        if (!parse_long_strings(text, as_json(&out))) {
+            as_json(&out) = ordered_json::parse(text);
+        }
         return out;
     } catch (const std::exception & e) {
         throw common_json_error(e.what());

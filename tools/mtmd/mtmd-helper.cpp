@@ -18,8 +18,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <mutex>
 #include <numeric>
 #include <cinttypes>
+#include <string>
+#include <tuple>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 //#define MTMD_AUDIO_DEBUG
@@ -511,6 +516,43 @@ static bool is_webp_file(const unsigned char * buf, size_t len) {
     return len >= 12 && memcmp(buf, "RIFF", 4) == 0 && memcmp(buf + 8, "WEBP", 4) == 0;
 }
 
+static mtmd_bitmap * decode_rgb_image(const unsigned char * buf, size_t len, bool placeholder) {
+    int nx, ny;
+    auto * data = wuffs_image_load_rgb_from_memory(buf, len, &nx, &ny);
+    if (!data) {
+        return nullptr;
+    }
+    auto * result = mtmd_bitmap_init(nx, ny, placeholder ? nullptr : data);
+    wuffs_image_free(data);
+    return result;
+}
+
+// sizes of the images that this process has decoded, by the hash of their files
+struct decoded_images {
+    std::mutex mutex;
+    std::unordered_map<std::string, std::pair<uint32_t, uint32_t>> sizes;
+
+    bool find(const std::string & id, uint32_t & nx, uint32_t & ny) {
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto it = sizes.find(id);
+        if (it == sizes.end()) {
+            return false;
+        }
+        std::tie(nx, ny) = it->second;
+        return true;
+    }
+
+    void add(const std::string & id, uint32_t nx, uint32_t ny) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (sizes.size() >= 10000) {
+            sizes.clear();
+        }
+        sizes[id] = { nx, ny };
+    }
+};
+
+static decoded_images g_decoded_images;
+
 static mtmd_bitmap * decode_still_image(const char * path, const unsigned char * buf, size_t len, bool placeholder,
                                         const mtmd_helper_video_init_params & params);
 static mtmd_helper_video * video_init(const mtmd_context * mctx, const char * path, const unsigned char * buf, size_t len,
@@ -526,6 +568,15 @@ static mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_impl(const mtmd_contex
     if (!placeholder) {
         // use sha256 to prevent cache poisoning
         id = hash_sha256_hex(buf, len);
+    }
+
+    const bool defer = opt.defer_images && !placeholder;
+    if (uint32_t nx, ny; defer && g_decoded_images.find(id, nx, ny)) {
+        auto * result = mtmd_bitmap_init_deferred(nx, ny, buf, len, [](const unsigned char * file, size_t file_len) {
+            return decode_rgb_image(file, file_len, false);
+        });
+        mtmd_bitmap_set_id(result, id.c_str());
+        return {result, nullptr};
     }
 
     if (audio_helpers::is_audio_file((const char *)buf, len)) {
@@ -549,12 +600,11 @@ static mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_impl(const mtmd_contex
     }
 
     // otherwise, we assume it's an image
-    int nx, ny;
-    auto * data = wuffs_image_load_rgb_from_memory(buf, len, &nx, &ny);
-    if (data) {
-        auto * result = mtmd_bitmap_init(nx, ny, placeholder ? nullptr : data);
+    if (auto * result = decode_rgb_image(buf, len, placeholder)) {
         mtmd_bitmap_set_id(result, id.empty() ? nullptr : id.c_str());
-        wuffs_image_free(data);
+        if (defer) {
+            g_decoded_images.add(id, mtmd_bitmap_get_nx(result), mtmd_bitmap_get_ny(result));
+        }
         return {result, nullptr};
     }
 
@@ -1116,6 +1166,7 @@ mtmd_helper_init_opt mtmd_helper_init_opt_default() {
     return {
         /* video_params        */ mtmd_helper_video_init_params_default(),
         /* audio_resample_sinc */ false,
+        /* defer_images        */ false,
     };
 }
 

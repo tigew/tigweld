@@ -38,7 +38,7 @@ If `FILES` is set, the scripts look only in that folder, otherwise in `MODELS` a
 
 `nano-router-bf16.gguf` and the draft file are parts of the model of Mistral, under its license: [LICENSE-nano.md](files/LICENSE-nano.md).
 
-We measured the first answer after the start with a build of December 27, behind a prompt of 4,100 to 4,300 tokens (one run each). With all files and with none of them: Qwen4 139 and 107 tok/s, Nano 70 and 58. We have not run them with only the directions missing. Then the output matrix is on the card. If Nano runs out of card memory at the start, a smaller `CELLS` makes room, for example `CELLS=262144`. Glimmer, with a build of December 29: 64 and 46 tok/s, and without the files its context has 400,128 tokens in place of 1M. This is what the files hold:
+We measured the first answer after the start with a build of December 27, behind a prompt of 4,100 to 4,300 tokens (one run each). With all files and with none of them: Qwen4 139 and 107 tok/s, Nano 70 and 58. With only the directions (and `nano.heat`) missing, both models also start and answer chats of 128K tokens. Behind a prompt of 32K tokens we measured 177 tok/s with Qwen4 and 90 with Nano, and 186 and 95 with directions that [make_dirs.py](make_dirs.py) made from public text (one run each). On December 30 we tested Qwen4 with directions from manual pages and three source files, on 32K tokens of other source code and of another manual: 182 tok/s with them and 174 without, 14.2 and 15.2 ms per step (means of six answers each). In all six pairs the steps were shorter with the directions. If Nano runs out of card memory at the start, a smaller `CELLS` should make room, for example `CELLS=262144`. Glimmer, with a build of December 29: 64 and 46 tok/s, and without the files its context has 400,128 tokens in place of 1M. This is what the files hold:
 
 | File | Content | How it was made | Used for |
 |---|---|---|---|
@@ -74,7 +74,7 @@ scripts/tigweld/make_dirs.py ~/models/qwen4-dirs.f32 ~/my-chats ~/notes.md   # o
 - The file has no text in it, but it is computed from your chats. Think about that before you publish it. For a file to share, use public text.
 - With a file that does not fit your texts, the server reads more rows of the output matrix from RAM.
 
-The script is tested with a very small model. We made our own files with other tools and the same calculation, and have not yet run this script with Qwen4 or Nano.
+With source code of this repository as the text, the two steps took 2 minutes with Qwen4 and 5 minutes with Nano on our PC. We made our own files with other tools and the same calculation.
 
 ## Hints
 

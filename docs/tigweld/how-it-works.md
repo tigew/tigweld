@@ -126,7 +126,7 @@ Glimmer has no experts, and 5.2 GiB of its feed-forward weights have no fixed pl
 - Chat memory that is still empty holds weights: 147 to 149 -> 101 to 103 ms per step at the start of a chat with 400K of context.
 - In each step some weights (917 MiB in this test) go over PCIe into a small ring while the CPU works on others: 89 to 94 -> 80 to 81 ms.
 - All of the free card memory is one connected area. The chat memory for 1M tokens takes 3.7 GiB, in pages of 2 MiB. The pages that the chat has not reached yet get a second address right behind the other weights, the last ones first. With each 14,563 tokens 52 MiB go back to the chat, and the next one of 72 plans says which weights leave. With a limit of 1M tokens, a chat of 382,905 tokens took 93 ms per step without this and 84 ms with it. Up to 400K tokens the higher limit costs almost no time.
-- 168 MiB are in managed memory. The driver takes them back when another program needs card memory, and the CPU computes these parts until they return. A missing part of 28 MiB costs about 1 ms per step.
+- 168 MiB are in managed memory. The driver takes them back when another program needs card memory, and the CPU computes these parts until they return. A missing part of 28 MiB costs about 1 ms per step. Twice a second the server asks for the pages that are gone. A part leaves if more than half of its pages are gone and there is no room for them. One step takes 12 ms longer when a part leaves, and one 36 ms longer when it comes back, so a part has to stay for about 50 steps. If one leaves sooner after a return, the wait until the next return doubles, from 1 to at most 16 seconds.
 - A planner simulates a step and decides who computes what.
 
 `TIGWELD_FFN_CPU_MIB`, `TIGWELD_FFN_LEND`, `TIGWELD_FFN_RING`, `TIGWELD_FFN_POOL`, `TIGWELD_FFN_LOAN_MIB`. Code: `src/llama-ffn-split.cpp`, `ggml/src/ggml-cpu/ffn-host.cpp`. Related work: PowerInfer.
@@ -143,7 +143,7 @@ A small linear map guesses the experts of the next layer from the input of this 
 
 10 of the 40 layers of Qwen4 have an attention that reads at most 512 blocks of 4 tokens, no matter how long the chat is. So the whole chat memory is in pinned RAM, and the card has only the last 1,024 tokens and the 4,096 blocks per layer that were used last. A kernel finds the blocks that are missing and reads them from RAM itself.
 
-A chat of 1M tokens needs 6.2 GiB of RAM and about 590 MiB on the card for the index. In short tests with one text it wrote 130 to 134 tok/s there. A context of 1M in place of 128K costs 0.19 ms per step in chats of 30K tokens, which is within the noise.
+A chat of 1M tokens needs 6.2 GiB of RAM and about 590 MiB on the card for the index. In a chat that grew to this length (December 30) it wrote 158 to 192 tok/s there, at 15.2 to 17.8 ms per step. A context of 1M in place of 128K costs 0.19 ms per step in chats of 30K tokens, which is within the noise.
 
 The keys and values are in NVFP4, a format with 4 bits. This model was trained for it, so this says nothing about other models. It takes 47% less memory than Q8_0. In a text with hidden facts the model found 121 of 129 at 128K tokens, the same number as llama.cpp with FP16. In another one it found 101 of 104 at 512K and 195 of 209 at 1M.
 
@@ -181,15 +181,19 @@ The search takes a random sample to guess a limit, keeps the keys above it and s
 
 For Glimmer there is a new attention kernel for K/V in Q4_0. It loads K and V in a faster way, multiplies K and Q in INT8 on the tensor cores and stops at the last cell that is in use. One layer, the kernel alone, 512 tokens over 41K / 131K / 393K cells that are all in use: 16.2 / 52.0 / 158.0 -> 10.5 / 34.0 / 103.5 ms. Half of the gain comes from the loading.
 
-In a test of the whole attention with made-up data the error was the same as with FP16 (0.0002 to 0.0003). All 404 tests for attention with Q4_0 in `test-backend-ops` pass with the switches of the start script (limit 0.0005), also the 14 of them in which large values of V cancel out over many cells.
+In a test of the whole attention with made-up data the error was the same as with FP16 (0.0002 to 0.0003). All 404 tests for attention with Q4_0 in `test-backend-ops` pass with the switches of the start script. 14 of them run this kernel: large values of V cancel out over 8,192 cells there, and the limit is 0.03. The others have other shapes and run other kernels (limit 0.0005). The newer kernels for Q4_0 have a test of their own, `test-cuda-attn-long` (limit 0.001 to 0.005).
 
-The sums are in FP32 now. With FP16 sums, attention that is spread evenly over 131,072 cells gave only 72% of the right value in batches of 512 tokens. That was a test with made-up data. With random data, and with the 1 to 8 tokens of a writing step, the value was right.
+This kernel now moves its FP16 sums to FP32 after 1,024 cells. With FP16 sums alone, attention that is spread evenly over 131,072 cells gave only 72% of the right value in batches of 512 tokens. That was a test with made-up data. With random data, and with the 1 to 8 tokens of a writing step, the value was right.
 
-In a very long chat this kernel still takes most of the time. A second one reads the cells of both K/V heads at once, so each row comes from the card memory in one piece, loads the next cells while it computes, and keeps its loop below 16 KB, the size of the instruction cache of a quarter of an SM. One layer, the kernel alone, 196,608 cells with 4 / 5 / 6 / 8 / 512 tokens: 0.43 / 0.63 / 0.81 / 0.81 / 51.6 -> 0.29 / 0.42 / 0.42 / 0.51 / 29.5 ms.
+In a very long chat this kernel still took most of the time. For up to 8 tokens there is a second one. It reads the cells of both K/V heads at once, so each row comes from the card memory in one piece, loads the next cells while it computes, and keeps its loop below 16 KB, the size of the instruction cache of a quarter of an SM. One layer, the kernel alone, 196,608 cells with 4 / 5 / 6 / 8 tokens: 0.43 / 0.63 / 0.81 / 0.81 -> 0.29 / 0.42 / 0.42 / 0.51 ms. With 512 tokens it took 29.5 ms in place of 51.6 ms.
 
-FP16 sums cannot hold many cells, and FP32 sums take twice the time. So this kernel adds in FP16 for 1,024 cells, then it moves the sums to a second set with a factor of 1/256, and no block takes more than 65,536 cells. In a simulation with real K, V and Q from a chat of 1.06M tokens its error is 0.2% per layer. The 4 bits of K alone cost 6.6%. Such a move first took 19 us, because each of the 64 values of a thread was read alone and waited for its answer. Now 32 are read at a time, and it takes about 4 us.
+For more than 8 tokens, so while the model reads, a third one has taken its place. A block works on 16 tokens and one K/V head. Half of its threads multiply K and Q in INT8 and compute the weights, the other half add up V in FP16. So both loops are short, and while one half waits for the memory the tensor cores work for the other half. One layer, the kernel alone, 512 tokens with K, V and Q of a real chat of 81,224 tokens: 12.0 -> 10.6 ms over 81,216 cells, 29.0 -> 25.2 ms over 196,608 cells (the same cells repeated).
 
-`TIGWELD_FATTN_Q4`, `TIGWELD_FATTN_LONG`, `TIGWELD_MASK_LENS`. Code: `ggml/src/ggml-cuda/fattn-mma-f16.cuh`, `ggml/src/ggml-cuda/fattn-long.cu`. Related work: llama.cpp #35562 and #35767 for the sums.
+39 of the 52 layers of Glimmer have a window of 2,048 tokens and K/V in Q8_0. For prompts they have a kernel of their own. It also multiplies K and Q in INT8, and it skips the cells that no token of a block can see. One layer, 512 tokens: 0.89 -> 0.46 ms. Below 97 tokens the older kernel is faster and stays in use, because a block always has places for 16 tokens and few blocks leave most of the card without work.
+
+FP16 sums cannot hold many cells, and FP32 sums take twice the time. So the three newer kernels add in FP16 for 1,024 cells, then they move the sums to a second set in FP16 with a factor of 1/256, and no block takes more than 65,536 cells. In a simulation of the second one with real K, V and Q from a chat of 1.06M tokens the error is 0.2% per layer. The 4 bits of K alone cost 6.6%. Such a move first took 19 us, because each of the 64 values of a thread was read alone and waited for its answer. Now 32 are read at a time, and it takes about 4 us.
+
+`TIGWELD_FATTN_Q4`, `TIGWELD_FATTN_LONG`, `TIGWELD_FATTN_WINDOW`, `TIGWELD_MASK_LENS`. Code: `ggml/src/ggml-cuda/fattn-mma-f16.cuh`, `ggml/src/ggml-cuda/fattn-long.cu`, `ggml/src/ggml-cuda/fattn-window.cu`. Related work: llama.cpp #35562 and #35767 for the sums.
 
 ## Prompts
 
@@ -216,6 +220,16 @@ The attention over lists has a kernel for large batches too. 1,024 tokens: 4.2 -
 The numbers of a batch are rounded a little differently then. Over 20,300 positions the next-word probabilities differ by a KL divergence of 0.0023. Two runs with the same settings differ by 0.0015, because an expert is computed by the card in one run and by the CPU in the next one.
 
 `TIGWELD_PP=3592`. Code: `ggml/src/ggml-cuda/pp-packed.cu`, `ggml/src/ggml-cuda/fattn-lists-pp.cuh`.
+
+### Loads that do not wait for each other
+
+Glimmer reads a prompt in batches of 512 tokens. In a chat of 33K tokens about two thirds of that time are products with matrices of 1 to 3 bits. Their kernel unpacks 64 rows of a matrix into 8-bit numbers and multiplies them with the numbers of all 512 tokens.
+
+The compiler uses one of the six counters of a group of 32 threads for all of its loads from the card memory. So a wait for one load is a wait for all loads that are on their way, and the compiler likes to start new loads right before such a wait. Each step of the loop waited for loads that had just begun. Now the loads come in groups. Each group starts right after the wait for the group before, and two instructions without an effect keep the compiler from moving it. This loop takes 17 to 25% less time, depending on the type of the matrix, and 22.7% less with the mix of types in Glimmer.
+
+Most of these matrices are on the card in another order of the same bits, in tiles of 4 rows and 512 values. Matrices in tiles with the same input now share its 8-bit copy. In the attention of Glimmer these are Q and the gate; K and V are not in tiles and still make their own. For groups of 512 tokens 64 numbers of it have a common scale, 32 before. The error against the exact product grows a little, from 0.0140% to 0.0147% (Q2_K) or from 0.0029% to 0.0036% (Q3_K) of the squared sum, far below the error of the weights themselves. The activation in the feed-forward part and the small operations between two parts of a layer (two sums, two norms and their factors, one kernel now) write this copy themselves, and then an input that nothing else reads gets no memory. For the input of the output matrix of the attention a small kernel still makes the copy.
+
+`TIGWELD_TILES`. Code: `ggml/src/ggml-cuda/mmq-tiles.cu`, `ggml/src/ggml-cuda/mmq-tiles-src.cu`.
 
 ### A table of 41 GB that stays on the SSD
 

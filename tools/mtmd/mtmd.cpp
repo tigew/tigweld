@@ -190,6 +190,13 @@ void mtmd_image_f32_batch::deserialize(mtmd_serialization & ser) {
     }
 }
 
+// the file of a deferred image, see mtmd_bitmap_init_deferred()
+struct mtmd_image_source {
+    std::vector<unsigned char> file;
+    mtmd_bitmap_decode_callback decode;
+};
+using mtmd_image_source_ptr = std::shared_ptr<const mtmd_image_source>;
+
 // for still image data, layout is RGBRGBRGB...
 // length of data must be nx * ny * 3 bytes
 //
@@ -209,6 +216,8 @@ struct mtmd_bitmap {
     // lazy-loaded bitmap
     mtmd_bitmap_lazy_callback lazy_callback = nullptr;
     void * lazy_user_data = nullptr;
+
+    mtmd_image_source_ptr source; // set on a deferred image, which is a placeholder until it is decoded
 
     mtmd_bitmap(const unsigned char * data, uint32_t nx, uint32_t ny)
         : nx(nx), ny(ny), is_audio(false) {
@@ -313,8 +322,13 @@ struct mtmd_image_tokens {
     mtmd_image_f32_batch batch_f32; // preprocessed image patches
     std::string id; // optional user-defined ID, useful for KV cache tracking
 
+    mtmd_image_source_ptr source; // if set, batch_f32 has only the size of the image, see mtmd_image_batch_prepare()
+
     // true if one of entries in batch_f32 is a placeholder
     bool is_placeholder() const {
+        if (source) {
+            return false;
+        }
         for (const auto & entry : batch_f32.entries) {
             if (entry.is_placeholder()) {
                 return true;
@@ -344,7 +358,8 @@ struct mtmd_image_tokens {
             image_idx,
             n_temporal_merge,
             batch_f32.clone(),
-            id
+            id,
+            source
         };
     }
 
@@ -1763,6 +1778,29 @@ static void mtmd_canvas_fill_tokens(mtmd_image_tokens & image_tokens, mtmd_image
     }
 }
 
+static mtmd_image_preproc_out mtmd_preprocess_bitmap(const mtmd_context * ctx, const mtmd_bitmap & bitmap) {
+    // convert mtmd_bitmap to mtmd_image_u8
+    mtmd_image_u8 img_u8;
+    img_u8.set_size(
+        {(int)bitmap.nx, (int)bitmap.ny},
+        bitmap.is_placeholder());
+    img_u8.cpy_buf(bitmap.get_ro_buf());
+
+    return bitmap.is_video_frame()
+        ? ctx->image_preproc->preprocess_video_frame(img_u8)
+        : ctx->image_preproc->preprocess(img_u8);
+}
+
+// returns nullptr on failure
+static mtmd::bitmap_ptr mtmd_decode_source(const mtmd_image_source & source) {
+    mtmd::bitmap_ptr bitmap(source.decode(source.file.data(), source.file.size()));
+    if (!bitmap || bitmap->is_audio || bitmap->is_placeholder()) {
+        LOG_ERR("%s: unable to decode the image\n", __func__);
+        return nullptr;
+    }
+    return bitmap;
+}
+
 struct mtmd_tokenizer {
     const mtmd_context * ctx;
 
@@ -2057,6 +2095,7 @@ struct mtmd_tokenizer {
             // TODO @ngxson : this is quite hacky because preprocessor only support batch with one single element, that need to be fixed in the future (e.g. by changing the preprocessor interface always take single input)
 
             mtmd_image_preproc_out preproc_out;
+            mtmd_image_source_ptr  source = bitmaps.size() == 1 ? bitmaps[0]->source : nullptr;
 
             for (const auto * bmp : bitmaps) {
                 // sanity check
@@ -2068,17 +2107,22 @@ struct mtmd_tokenizer {
                     return 2;
                 }
 
-                // convert mtmd_bitmap to mtmd_image_u8
-                mtmd_image_u8 img_u8;
-                img_u8.set_size(
-                    {(int)bmp->nx, (int)bmp->ny},
-                    bmp->is_placeholder());
-                img_u8.cpy_buf(bmp->get_ro_buf());
-
                 // preprocess image
-                mtmd_image_preproc_out tmp_preproc_out = bmp->is_video_frame()
-                    ? ctx->image_preproc->preprocess_video_frame(img_u8)
-                    : ctx->image_preproc->preprocess(img_u8);
+                mtmd_image_preproc_out tmp_preproc_out = mtmd_preprocess_bitmap(ctx, *bmp);
+
+                // a deferred image stays a placeholder only if it is a single entry
+                // note: a size that resize() refuses for an image is not refused for a placeholder
+                const auto & entries = tmp_preproc_out.entries;
+                const bool   keep    = source && entries.size() == 1 && tmp_preproc_out.grid_x <= 0 && !tmp_preproc_out.has_overview() &&
+                                       std::max(entries[0].nx(), entries[0].ny()) <= 65536;
+                if (bmp->source && !keep) {
+                    const auto decoded = mtmd_decode_source(*bmp->source);
+                    if (!decoded) {
+                        return 2;
+                    }
+                    tmp_preproc_out = mtmd_preprocess_bitmap(ctx, *decoded);
+                    source.reset();
+                }
 
                 // move entries and grid dimensions to the "global" preproc_out
                 for (auto & entry : tmp_preproc_out.entries) {
@@ -2250,6 +2294,7 @@ struct mtmd_tokenizer {
 
                 image_tokens->batch_f32 = std::move(batch_f32);
                 image_tokens->id = bitmaps[0]->id; // optional
+                image_tokens->source = std::move(source);
 
                 LOG_DBG("image_tokens->nx = %d\n", image_tokens->nx);
                 LOG_DBG("image_tokens->ny = %d\n", image_tokens->ny);
@@ -2665,6 +2710,27 @@ int32_t mtmd_tokenize_from_parts(const mtmd_context * ctx,
     }
 }
 
+// copy of batch_f32, the pixels of a deferred image come from its file
+static bool mtmd_image_batch_prepare(const mtmd_context * ctx, const mtmd_image_tokens & image_tokens, mtmd_image_f32_batch & batch) {
+    batch = image_tokens.batch_f32.clone();
+    if (!image_tokens.source) {
+        return true;
+    }
+    const auto decoded = mtmd_decode_source(*image_tokens.source);
+    if (!decoded) {
+        return false;
+    }
+    const auto entries = mtmd_preprocess_bitmap(ctx, *decoded).entries;
+    GGML_ASSERT(batch.entries.size() == 1);
+    auto & entry = batch.entries[0];
+    if (entries.size() != 1 || entries[0].nx() != entry.nx() || entries[0].ny() != entry.ny()) {
+        LOG_ERR("%s: the image does not have the size that was given for it\n", __func__);
+        return false;
+    }
+    entry.cpy_buf(entries[0].get_ro_buf());
+    return true;
+}
+
 static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * image_tokens, std::vector<float> & out_embd) {
     mtmd_subcontext * sctx = ctx->ctx_v.get();
     if (!sctx) {
@@ -2679,6 +2745,12 @@ static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * im
     if (image_tokens->is_placeholder()) {
         LOG_ERR("%s: image tokens batch is placeholder\n", __func__);
         return 1;
+    }
+
+    if (image_tokens->source) {
+        mtmd_image_f32_batch batch;
+        const bool ok = mtmd_image_batch_prepare(ctx, *image_tokens, batch) && sctx->encode_batch(ctx->n_threads, &batch, out_embd);
+        return ok ? 0 : 1;
     }
 
     if (image_tokens->pos == MTMD_POS_TYPE_CANVAS) {
@@ -4918,12 +4990,21 @@ static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
     mtmd::input_chunk_ptr batch_chunk(mtmd_input_chunk_copy(batch->entries[0]));
     if (batch_chunk->tokens_image) {
         auto & b0_f32 = batch_chunk->tokens_image->batch_f32;
+        if (batch_chunk->tokens_image->source) {
+            if (!mtmd_image_batch_prepare(batch->ctx, *batch->entries[0]->tokens_image, b0_f32)) {
+                return 1;
+            }
+            batch_chunk->tokens_image->source.reset();
+        }
         // copy all entries from other chunks into the first chunk's batch_f32
         // note: skip first entry because it's already in batch_chunk
         for (size_t ic = 1; ic < batch->entries.size(); ic++) {
             auto & chunk = batch->entries[ic];
             GGML_ASSERT(chunk->tokens_image);
-            auto b1_f32 = chunk->tokens_image->batch_f32.clone();
+            mtmd_image_f32_batch b1_f32;
+            if (!mtmd_image_batch_prepare(batch->ctx, *chunk->tokens_image, b1_f32)) {
+                return 1;
+            }
             for (size_t i = 0; i < b1_f32.entries.size(); i++) {
                 b0_f32.entries.push_back(std::move(b1_f32.entries[i]));
             }
@@ -5180,6 +5261,16 @@ mtmd_bitmap * mtmd_bitmap_init_lazy(const mtmd_context * ctx,
     bitmap->lazy_callback = callback;
     bitmap->lazy_user_data = user_data;
     mtmd_bitmap_set_id(bitmap, id);
+    return bitmap;
+}
+
+mtmd_bitmap * mtmd_bitmap_init_deferred(uint32_t nx,
+                                        uint32_t ny,
+                                        const unsigned char * buf,
+                                        size_t len,
+                                        mtmd_bitmap_decode_callback decode) {
+    mtmd_bitmap * bitmap = new mtmd_bitmap(nullptr, nx, ny);
+    bitmap->source = std::make_shared<const mtmd_image_source>(mtmd_image_source{ { buf, buf + len }, decode });
     return bitmap;
 }
 

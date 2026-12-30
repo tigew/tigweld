@@ -24,8 +24,8 @@ export LD_LIBRARY_PATH="$BIN${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 # MiB of the feed-forward weights that have no fixed place on the card
 CTX="${CTX:-1048576}"
 case "$CTX" in
-  400128)  mib=3010 ;;
-  1048576) mib=5298 ;;
+  400128)  mib=3019 ;;
+  1048576) mib=5307 ;;
   *) echo "CTX has to be 400128 or 1048576" >&2; exit 1 ;;
 esac
 cpu='blk\.\d+\.ffn_(up|gate|down)\.weight=CPU' args=()
@@ -51,11 +51,11 @@ fi
 # 1M tokens fit if at most 5574 MiB of these weights have no fixed place: not without the side files, and not with less than 6884 MiB of free card memory
 if [ "$CTX" = 1048576 ] && [ -z "${CPU_MIB:-}" ] && [ "$mib" -gt 5574 ]; then
   echo "1M tokens do not fit, the context is 400128 tokens"
-  CTX=400128 mib=$((mib - 5298 + 3010))
+  CTX=400128 mib=$((mib - 5307 + 3019))
 fi
 
 # the feed-forward weights are split between the card and the CPU: some stay in RAM, some go over PCIe in each step, some use free chat memory, and 168 MiB are in memory that the desktop can take back at any time
-export TIGWELD_FFN_CPU_MIB="${CPU_MIB:-$mib}" TIGWELD_FFN_LEND=1 TIGWELD_FFN_RING=1 TIGWELD_FFN_POOL=1 TIGWELD_FFN_AHEAD=8 TIGWELD_FFN_TAIL_MIB=108 TIGWELD_FFN_INP_LAYERS=5 TIGWELD_FFN_LOAN_MIB=168
+export TIGWELD_FFN_CPU_MIB="${CPU_MIB:-$mib}" TIGWELD_FFN_LEND=1 TIGWELD_FFN_RING=1 TIGWELD_FFN_POOL=1 TIGWELD_FFN_AHEAD=8 TIGWELD_FFN_TAIL_MIB=117 TIGWELD_FFN_INP_LAYERS=5 TIGWELD_FFN_LOAN_MIB=168
 # who does what comes from a simulated step with these numbers of this PC: how often a step has 3 to 8 tokens, and the times of the attention
 export TIGWELD_FFN_ROWS=3:3,4:50,5:26,6:6,7:4,8:11 TIGWELD_FFN_TIMES=200000,1.32,8000000 TIGWELD_FFN_CPU_SPEED=100 TIGWELD_FFN_PLAN="${PLAN:-$MODELS/glimmer-plan.txt}"
 # the CPU has a part of the draft model too, after its part of the large model
@@ -67,11 +67,11 @@ export TIGWELD_SPEC_ADAPTIVE=1 TIGWELD_SPEC_ADAPTIVE_CURVE=46.0,46.3,46.6,46.8,4
 
 # kernels
 export TIGWELD_TILES=2 TIGWELD_FFN_ENDS=1 TIGWELD_ATTN_FUSE=1 TIGWELD_MMVQ_WIDE=1 TIGWELD_MMVQ_FEW=1 TIGWELD_MMVF_FEW=1 TIGWELD_CPU_FEW=1 TIGWELD_FEW_COLS=8 TIGWELD_Q8_SHARE=1
-export TIGWELD_FATTN_GQA=1 TIGWELD_FATTN_Q4=2 TIGWELD_FATTN_LONG=4096 TIGWELD_MASK_LENS=1 TIGWELD_KV_PAD=4096 TIGWELD_KV_SWA=q8_0
+export TIGWELD_FATTN_GQA=1 TIGWELD_FATTN_Q4=2 TIGWELD_FATTN_LONG=4096 TIGWELD_FATTN_WINDOW=97 TIGWELD_MASK_LENS=1 TIGWELD_KV_PAD=4096 TIGWELD_KV_SWA=q8_0
 
 # launches, copies, memory and sampling. GGML_CUDA_DISABLE_GRAPHS is a switch of llama.cpp
 export TIGWELD_LATE_SYNC=2 TIGWELD_LATE_FILL=1 TIGWELD_ROUTER_HOST=1 TIGWELD_KERNEL_COPY=262144 TIGWELD_COPY_MERGE=1 TIGWELD_GRAPH_ARENAS=16
-export TIGWELD_CUDA_STACK=416 TIGWELD_SMALL_POOL=1 TIGWELD_THP=madvise TIGWELD_TOKEN_CACHE=1
+export TIGWELD_CUDA_STACK=512 TIGWELD_SMALL_POOL=1 TIGWELD_THP=madvise TIGWELD_TOKEN_CACHE=1
 export TIGWELD_FAST_TOP_K=1 TIGWELD_DEVICE_TOP_K=64 GGML_CUDA_DISABLE_GRAPHS=1
 
 # a new chat takes the common start of a saved one, a chat that its client has just shortened is not saved again
@@ -84,8 +84,9 @@ fi
 export TIGWELD_BACKGROUND="${BACKGROUND:-1-8192}"
 
 # images: the weights of the encoder stay on the SSD, it borrows card memory from the feed-forward weights while it reads an image
+# a client sends all images of a chat again with each request, known ones are not unpacked again
 if [ "${IMAGES:-1}" = 1 ] && [ -e "$MMPROJ" ]; then
-  export TIGWELD_MMPROJ_HOST=2
+  export TIGWELD_MMPROJ_HOST=2 TIGWELD_DEFER_IMAGES=1
   args+=(--mmproj "$MMPROJ")
 fi
 

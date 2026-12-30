@@ -15,6 +15,25 @@ void ggml_cuda_rows_to_int8(ggml_backend_cuda_context & ctx, const ggml_tensor *
 // the matmul reads q8_1 rows that another op wrote
 bool ggml_cuda_int8_mul_mat_supported(const ggml_tensor * mul_mat);
 
+// s = x + rows, dst = RMS_NORM(s)*w1 + y, out = RMS_NORM(dst)*w2
+struct ffn_ends_nodes {
+    int                 end;            // the last node
+    const ggml_tensor * x;
+    const ggml_tensor * rows;           // BF16 or F32, can be null
+    const ggml_tensor * norm1;
+    const ggml_tensor * w1;
+    const ggml_tensor * y;
+    const ggml_tensor * dst;
+    const ggml_tensor * norm2;
+    const ggml_tensor * w2;
+    const ggml_tensor * out;
+    const ggml_tensor * out_q8   = nullptr; // casts of out, then nothing else reads out
+    const ggml_tensor * out_q8_K = nullptr;
+};
+
+// the group that starts at node i, only checks that do not depend on the data pointers
+bool ggml_cuda_ffn_ends_match(const ggml_cgraph * cgraph, int i, ffn_ends_nodes & m);
+
 // returns the number of nodes to skip
 int ggml_cuda_try_fuse_ffn_ends(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
 

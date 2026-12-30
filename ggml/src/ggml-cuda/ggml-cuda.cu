@@ -41,6 +41,7 @@
 #include "ggml-cuda/split-head.cuh"
 #include "ggml-cuda/mm.cuh"
 #include "ggml-cuda/mmvf.cuh"
+#include "ggml-cuda/mmq-tiles.cuh"
 #include "ggml-cuda/mmvq-tiles.cuh"
 #include "ggml-cuda/moe-relu-op.cuh"
 #include "ggml-cuda/norm.cuh"
@@ -3519,6 +3520,7 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
         if ((ggml_cuda_q8_share_enabled() || ggml_cuda_op_scratch(cgraph->nodes[i]) != nullptr) && (cgraph->nodes[i]->op == GGML_OP_MUL_MAT || cgraph->nodes[i]->op == GGML_OP_MUL_MAT_ID) && cgraph->nodes[i]->extra != nullptr) {
             prop.extra_data = ((const ggml_tensor *) cgraph->nodes[i]->extra)->data;
         }
+        prop.wide_data = ggml_cuda_wide_data(cgraph->nodes[i]);
 
         for (int j = 0; j < GGML_MAX_SRC; ++j) {
             if (cgraph->nodes[i]->src[j]) {
@@ -3810,6 +3812,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     ggml_cuda_weight_ring_begin(node, cuda_ctx->stream());
                 }
 
+                if (ggml_cuda_wide_glu(*cuda_ctx, node)) {
+                    continue;
+                }
+
                 ggml_cuda_next_read_set(cgraph, i);
                 // a matmul with weights in tiles is always a kernel of its own
                 const auto tiled = [](const ggml_tensor * t) { return t->op == GGML_OP_MUL_MAT && ggml_cuda_is_tiled(t->src[0]); };
@@ -3845,6 +3851,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     i += nodes_to_skip;
                     continue;
                 }
+                if (node->data == GGML_BACKEND_NO_MEMORY) {
+                    GGML_ABORT("%s (%s) has no memory and no fused kernel has taken it, GGML_CUDA_DISABLE_FUSION=1 turns this off\n", node->name, ggml_op_name(node->op));
+                }
 #ifndef NDEBUG
                 // On integrated GPUs (APUs, e.g. RDNA3.5) the scheduler may place a
                 // node's output on the host-visible buffer, which the compute path
@@ -3852,7 +3861,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 assert(ggml_backend_buft_is_cuda_device(node->buffer->buft, cuda_ctx->device) ||
                        (integrated && ggml_backend_buft_is_cuda_host(node->buffer->buft)));
                 for (int j = 0; j < GGML_MAX_SRC; j++) {
-                    if (node->src[j] != nullptr) {
+                    if (node->src[j] != nullptr && node->src[j]->data != GGML_BACKEND_NO_MEMORY) {
                         assert(node->src[j]->buffer);
                         assert(ggml_backend_buft_is_cuda_device(node->src[j]->buffer->buft, cuda_ctx->device) ||
                                (integrated && ggml_backend_buft_is_cuda_host(node->src[j]->buffer->buft)));
@@ -3861,10 +3870,6 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #else
                 GGML_UNUSED(integrated);
 #endif  // NDEBUG
-
-                if (node->data == GGML_BACKEND_NO_MEMORY) {
-                    GGML_ABORT("%s (%s) has no memory and no fused kernel has taken it, TIGWELD_NO_MEMORY=0 turns this off\n", node->name, ggml_op_name(node->op));
-                }
 
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
                 if (!ok) {
@@ -4263,6 +4268,7 @@ static void ggml_cuda_tiles_add_scratch(const int device, ggml_cgraph * cgraph, 
         return;
     }
     ggml_cuda_set_device(device);
+    ggml_cuda_wide_add_scratch(device, cgraph, params, !ggml_cuda_fusion_disabled());
     const size_t size_fixup = ggml_cuda_info().devices[device].nsm*128*128*sizeof(float); // see mul_mat_q_stream_k
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         ggml_tensor * node = cgraph->nodes[i];
@@ -4270,11 +4276,12 @@ static void ggml_cuda_tiles_add_scratch(const int device, ggml_cgraph * cgraph, 
             continue;
         }
         const ggml_tensor * src1 = node->src[1];
+        if (ggml_cuda_op_scratch(node) != nullptr) {
+            continue; // see ggml_cuda_wide_add_scratch
+        }
         size_t size;
         if (!ggml_cuda_is_tiled(node->src[0])) {
             size = GGML_PAD(ggml_row_size(GGML_TYPE_Q8_1, GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING))*ggml_nrows(src1) + 64*1024, 128) + size_fixup;
-        } else if (ggml_cuda_tiles_wide(node->src[0], src1, node)) {
-            size = GGML_PAD(ggml_cuda_tiles_wide_size(src1), 128) + GGML_PAD(ggml_cuda_tiles_wide_parts(device), 128);
         } else {
             size = GGML_PAD(ggml_cuda_tiles_max_rows(node->src[0], src1)*node->src[0]->nb[1], 128) + GGML_PAD(ggml_row_size(GGML_TYPE_Q8_1, ggml_nelements(src1)) + 64*1024, 128) + size_fixup;
         }
@@ -4294,6 +4301,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT) {
             cgraph->nodes[i]->extra = nullptr;
         }
+        ggml_cuda_wide_reset(cgraph->nodes[i]);
     }
 
     static bool enable_graph_optimization = [] {

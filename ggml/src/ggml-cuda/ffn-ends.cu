@@ -18,23 +18,7 @@ static bool ffn_ends_enabled() {
     return enabled;
 }
 
-struct ffn_ends_nodes {
-    int                 end;            // the last node
-    const ggml_tensor * x;
-    const ggml_tensor * rows;           // can be null
-    const ggml_tensor * norm1;
-    const ggml_tensor * w1;
-    const ggml_tensor * y;
-    const ggml_tensor * dst;
-    const ggml_tensor * norm2;
-    const ggml_tensor * w2;
-    const ggml_tensor * out;
-    const ggml_tensor * out_q8   = nullptr; // casts of out, then nothing else reads out
-    const ggml_tensor * out_q8_K = nullptr;
-};
-
-// only checks that do not depend on the data pointers
-static bool ffn_ends_match(const ggml_cgraph * cgraph, int i, ffn_ends_nodes & m) {
+bool ggml_cuda_ffn_ends_match(const ggml_cgraph * cgraph, int i, ffn_ends_nodes & m) {
     constexpr int n_max = 8;
     const ggml_tensor * nodes[n_max];
     int     idxs[n_max];
@@ -67,7 +51,7 @@ static bool ffn_ends_match(const ggml_cgraph * cgraph, int i, ffn_ends_nodes & m
         s      = next(GGML_OP_ADD);
         m.x    = s->src[0];
         m.rows = s->src[1];
-        if (m.rows->type != GGML_TYPE_BF16 || !ggml_is_contiguous(m.rows) || !ggml_are_same_shape(m.rows, m.x)) {
+        if ((m.rows->type != GGML_TYPE_BF16 && m.rows->type != GGML_TYPE_F32) || !ggml_is_contiguous(m.rows) || !ggml_are_same_shape(m.rows, m.x)) {
             return false;
         }
     } else {
@@ -139,9 +123,9 @@ static bool ffn_ends_match(const ggml_cgraph * cgraph, int i, ffn_ends_nodes & m
     return ggml_can_fuse_subgraph_ext(cgraph, idxs, n, ops, outs, n_outs);
 }
 
-// the plan of the large graphs stays as it is
+// for small batches only, the large ones have a kernel in mmq-tiles-src.cu
 static bool ffn_ends_match_small(const ggml_cgraph * cgraph, const int i, ffn_ends_nodes & m) {
-    return ffn_ends_enabled() && ffn_ends_match(cgraph, i, m) && m.dst->ne[1] <= FFN_ENDS_MAX_ROWS;
+    return ffn_ends_enabled() && ggml_cuda_ffn_ends_match(cgraph, i, m) && m.dst->ne[1] <= FFN_ENDS_MAX_ROWS && (m.rows == nullptr || m.rows->type == GGML_TYPE_BF16);
 }
 
 const ggml_tensor * ggml_cuda_ffn_ends_writes_q8(const ggml_cgraph * cgraph, const int i) {

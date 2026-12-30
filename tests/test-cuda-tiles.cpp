@@ -30,17 +30,29 @@ static std::vector<float> mul_mat(ggml_backend_t backend, ggml_tensor * weights,
     return res;
 }
 
-// input in blocks of 32 values with 8 bits and a scale of 16 bits, as the kernels use it
-static std::vector<double> quantize(const std::vector<float> & input) {
+// input in blocks of 32 values with 8 bits and a scale of 16 bits, as the kernels use it. The first n_64 values are in blocks of 64
+static std::vector<double> quantize(const std::vector<float> & input, size_t n_64 = 0) {
     std::vector<double> res(input.size());
-    for (size_t i = 0; i < input.size(); i += 32) {
+    for (size_t i = 0, n_block; i < input.size(); i += n_block) {
+        n_block = i < n_64 ? 64 : 32;
         float max = 0.0f;
-        for (size_t j = i; j < i + 32; ++j) {
+        for (size_t j = i; j < i + n_block; ++j) {
             max = std::max(max, std::fabs(input[j]));
         }
-        const float scale = max/127.0f;
-        for (size_t j = i; j < i + 32; ++j) {
-            res[j] = std::round(input[j]*(1.0f/scale))*(double) ggml_fp16_to_fp32(ggml_fp32_to_fp16(scale));
+        const float scale    = max/127.0f;
+        const float scale_16 = i < n_64 ? ggml_bf16_to_fp32(ggml_fp32_to_bf16(scale)) : ggml_fp16_to_fp32(ggml_fp32_to_fp16(scale));
+        for (size_t j = i; j < i + n_block; ++j) {
+            res[j] = std::round(input[j]*(1.0f/(i < n_64 ? scale_16 : scale)))*(double) scale_16;
+        }
+    }
+    return res;
+}
+
+static std::vector<double> mul_rows(const std::vector<float> & rows, const double * column, int64_t n_values) {
+    std::vector<double> res(rows.size()/n_values);
+    for (size_t r = 0; r < res.size(); ++r) {
+        for (int64_t i = 0; i < n_values; ++i) {
+            res[r] += rows[r*n_values + i]*column[i];
         }
     }
     return res;
@@ -59,6 +71,10 @@ int main() {
         return 0;
     }
     ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
+    if (!tiles_i->init(dev, GGML_TYPE_IQ2_XS, 512, 512)) {
+        printf("skipped: no tiles on this device\n");
+        return 0;
+    }
 
     std::mt19937 rng(1234);
     const auto random = [&](size_t n) {
@@ -105,30 +121,43 @@ int main() {
             ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
             ggml_backend_tensor_set(usual, rows.data(), 0, rows.size());
             ggml_backend_tensor_set(tiles, rows.data(), 0, rows.size());
-            if (tiles_i->convert(&tiles, 1) != 1) {
-                printf("skipped: no tiles on this device\n");
-                return 0;
-            }
+            GGML_ASSERT(tiles_i->convert(&tiles, 1) == 1);
             // the kernel for many columns rounds the weights, only those of Q3_K are bytes already. The columns are in groups of 64, and 8, 4, 2 or 1 of these at a time
             const bool wide = n_rows % 512 == 0;
             std::vector<int> columns = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 32, 33, 512 };
             if (wide) {
-                columns.insert(columns.end(), { 64, 100, 200, 420, 700 });
+                columns.insert(columns.end(), { 64, 100, 200, 420, 501, 700, 1000 });
             }
             for (const int n_cols : columns) {
                 const auto input = random(n_values*n_cols);
                 const auto res   = mul_mat(backend.get(), tiles, input);
                 if (n_cols > 32) {
-                    // the others use the usual order again, in parts of the rows. The sums can be in another order then
                     const auto expected = mul_mat(backend.get(), usual, input);
-                    double sum = 0.0;
-                    double err = 0.0;
-                    for (size_t i = 0; i < res.size(); ++i) {
-                        sum += (double) expected[i]*expected[i];
-                        err += ((double) res[i] - expected[i])*((double) res[i] - expected[i]);
+                    // 8 groups at a time have a scale for 64 values
+                    const auto input_q = quantize(input, wide ? (n_cols + 63)/512*512*n_values : 0);
+                    double sum     = 0.0;
+                    double err     = 0.0;
+                    double err_def = 0.0;
+                    for (int64_t c = 0; c < n_cols; ++c) {
+                        const auto prod = wide ? mul_rows(values, input_q.data() + c*n_values, n_values) : std::vector<double>();
+                        for (int64_t r = 0; r < n_rows; ++r) {
+                            const double x = res[c*n_rows + r];
+                            const double y = expected[c*n_rows + r];
+                            sum += y*y;
+                            err += (x - y)*(x - y);
+                            if (wide) {
+                                err_def += (x - prod[row_ids[r]])*(x - prod[row_ids[r]]);
+                            }
+                        }
                     }
-                    if (!(err <= (wide ? 2e-4 : 1e-12)*sum) || (wide && type != GGML_TYPE_Q3_K && err < 1e-7*sum)) {
-                        printf("%s, %d x %d, %d columns: NMSE %.1e FAILED\n", ggml_type_name(type), (int) n_values, (int) n_rows, n_cols, err/sum);
+                    // the others use the usual order again, in parts of the rows. The sums can be in another order then
+                    bool ok = err <= 1e-12*sum;
+                    if (wide) {
+                        // only the rounding of the weights is left
+                        ok = type == GGML_TYPE_Q3_K ? err_def <= 2e-6*sum : err_def <= 1.3e-4*sum && err > 1e-7*sum;
+                    }
+                    if (!ok) {
+                        printf("%s, %d x %d, %d columns: NMSE %.1e, to the usual kernel %.1e FAILED\n", ggml_type_name(type), (int) n_values, (int) n_rows, n_cols, err_def/sum, err/sum);
                         n_fail++;
                     }
                     continue;
@@ -136,17 +165,14 @@ int main() {
                 const auto input_q = quantize(input);
                 double err_max = 0.0;
                 for (int64_t c = 0; c < n_cols; ++c) {
-                    double exact[N_UNIQUE] = {};
+                    const auto prod = mul_rows(values, input_q.data() + c*n_values, n_values);
                     double sum = 0.0;
-                    for (int64_t r = 0; r < N_UNIQUE; ++r) {
-                        for (int64_t i = 0; i < n_values; ++i) {
-                            exact[r] += values[r*n_values + i]*input_q[c*n_values + i];
-                        }
-                        sum += exact[r]*exact[r];
+                    for (const double y : prod) {
+                        sum += y*y;
                     }
                     for (int64_t r = 0; r < n_rows; ++r) {
-                        const double err = std::fabs(res[c*n_rows + r] - exact[row_ids[r]])/std::sqrt(sum/N_UNIQUE);
-                        err_max = err <= err_max ? err_max : err; // keeps NaN
+                        const double err = std::fabs(res[c*n_rows + r] - prod[row_ids[r]])/std::sqrt(sum/N_UNIQUE);
+                        err_max = err_max < err || std::isnan(err) ? err : err_max; // keeps NaN
                     }
                 }
                 // one input value can be rounded the other way, that counts more in a short row
