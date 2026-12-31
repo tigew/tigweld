@@ -71,7 +71,7 @@ flowchart LR
 - **Drafts that are worth their time.** A guess only goes into the check if its chance to be right is worth the time that it costs. [More](docs/tigweld/how-it-works.md#drafts)
 - **The chat goes first.** Side requests of an agent, such as titles and summaries, stop when a message of the chat comes, keep their state and go on later. The start scripts of Nano and Glimmer turn this on, the one of Qwen4 does not. [More](docs/tigweld/how-it-works.md#server)
 
-[How it works](docs/tigweld/how-it-works.md) explains these and more, with the numbers, the [related work](docs/tigweld/how-it-works.md#related-work) and [what did not work](docs/tigweld/how-it-works.md#what-did-not-work).
+[How it works](docs/tigweld/how-it-works.md) explains these and more, with the numbers, the [related work](docs/tigweld/how-it-works.md#related-work) and [what did not work](docs/tigweld/how-it-works.md#what-did-not-work). [What comes next](docs/tigweld/plan.md) is the plan.
 
 ## The PC
 
@@ -98,7 +98,7 @@ Most changes are switches (`TIGWELD_...`), and nearly all of these are off by de
 
 ## What to expect elsewhere
 
-- **Another NVIDIA card:** the kernels are written for Turing (`-DCMAKE_CUDA_ARCHITECTURES=75`) and tested on this card only. The code should compile for newer NVIDIA cards (the files are checked for the RTX 30 series), but nobody has run it there, and the best sizes will be different.
+- **Another NVIDIA card:** the kernels are written for Turing (`-DCMAKE_CUDA_ARCHITECTURES=75`) and tuned on this card only. On an RTX 3070 with an EPYC 7402 the Turing build of Nano runs too, after a small change in `ggml-cuda.cu` that is not in this repository: it reports the card as Turing. The driver translates the kernels, so the first start takes about four minutes. With the larger IQ3_S weights, all of them in RAM, it wrote 94 to 107 tok/s and read 2,017 to 2,051 tok/s at 32K (December 31, 2026, three runs, without the directions). Kernels made for that card are [planned](docs/tigweld/plan.md).
 - **Another system:** only Linux on an x86-64 CPU with AVX2, GCC and CUDA is built and tested. Windows, macOS, ARM, clang and AMD cards will most likely not even compile. Use llama.cpp there.
 - **Another model:** most switches look for the exact shape of these three models and do nothing when they do not find it.
 - **More than one user:** the server is tuned for one chat at a time.
