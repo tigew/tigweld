@@ -7,6 +7,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <stdexcept>
+#include <system_error>
 #include <cerrno>
 #include <algorithm>
 #include <atomic>
